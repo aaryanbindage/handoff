@@ -769,6 +769,40 @@ describe('sessions, restarts and the network', () => {
 
 describe('host command (new chats from the watch)', () => {
   const CLI = new URL('../cli/handoff.mjs', import.meta.url).pathname
+  test('host --resume / -r opens a Handoff chat (host or start), picked by name or from the list', async () => {
+    const dir = tmpDir()
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cwn-root-')))
+    for (const p of ['a', 'b']) fs.mkdirSync(path.join(root, p))
+    fs.writeFileSync(path.join(dir, 'host-chats.json'), JSON.stringify({
+      older: { dir: path.join(root, 'a'), session: 's-older', started: true, lastUsed: '2026-01-01T00:00:00Z' },
+      'My Game': { dir: path.join(root, 'b'), session: 's-game', started: true, lastUsed: '2026-02-01T00:00:00Z' },
+      unstarted: { dir: path.join(root, 'a'), session: 's-none', started: false },
+    }))
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'cwn-bin-'))
+    fs.writeFileSync(path.join(bin, 'claude'), '#!/bin/sh\necho "ran in $(pwd): $1 $2"\n', { mode: 0o755 })
+    // a `handoff start` chat (its transcript names Handoff's tools) and a plain claude one, in Claude Code's projects folder
+    const config = fs.mkdtempSync(path.join(os.tmpdir(), 'cwn-claude-'))
+    fs.mkdirSync(path.join(config, 'projects', 'x'), { recursive: true })
+    const transcript = (id, lines) => fs.writeFileSync(path.join(config, 'projects', 'x', `${id}.jsonl`), lines.map(l => JSON.stringify(l)).join('\n'))
+    transcript('s-mine', [{ type: 'user', cwd: path.join(root, 'a') }, { type: 'attachment', tools: ['mcp__handoff__watch_note_done'] },
+      { type: 'ai-title', aiTitle: 'Old title' }, { type: 'custom-title', customTitle: 'Website' }])
+    transcript('s-plain', [{ type: 'user', cwd: path.join(root, 'a') }, { type: 'custom-title', customTitle: 'Not handoff' }])
+    const { spawnSync } = await import('node:child_process')
+    const resume = (args, input = '') => spawnSync(process.execPath, [CLI, 'host', ...args], {
+      input, encoding: 'utf8', env: { ...process.env, CLAUDE_WATCH_NOTES_DIR: dir, CLAUDE_CONFIG_DIR: config, PATH: `${bin}:${process.env.PATH}` },
+    })
+    assert.match(resume(['--resume', 'my game']).stdout, new RegExp(`ran in ${path.join(root, 'b')}: --resume s-game`))
+    const listed = resume(['-r'], '3\n').stdout // Website (now), My Game, older
+    assert.match(listed, /1\. Website .*\n.*2\. My Game .*\n.*3\. older /)
+    assert.ok(!listed.includes('unstarted') && !listed.includes('Not handoff') && !listed.includes('Old title'))
+    assert.match(listed, /--resume s-older/)
+    // a start chat opens with handoff start, so it listens for the watch again (the fake claude gets start's arguments)
+    const mine = resume(['-r', 'website']).stdout
+    assert.match(mine, /listening for the watch/)
+    assert.match(mine, new RegExp(`ran in ${path.join(root, 'a')}: --permission-mode auto`))
+    assert.equal(resume(['-r', 'nope']).status, 1)
+  })
+
   test('lists every chat it has, however old, newest first', async () => {
     const dir = tmpDir(); const cfg = pairDir(dir)
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cwn-root-')))

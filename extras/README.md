@@ -43,5 +43,5 @@ These switches can't be flipped for you:
 ## Be aware
 
 With these on, a chat can do anything you could do at the Mac, while nobody is watching. And with
-`cover`, your Mac is only as locked as a program can make it: anyone who knows the shortcut below, or
-Force Quit, gets in. It keeps out people who just open the lid, not people who know about it.
+`cover`, your Mac is only as locked as a program can make it: anyone who knows the shortcut below gets
+in. It keeps out people who just open the lid, not people who know about it.

@@ -7,6 +7,7 @@
 //   handoff unpair            forget the watch this Mac is paired with
 //   handoff start [--name N] [args...]   start Claude Code listening for ideas
 //   handoff host [folder]     let the watch start chats in folder's projects (run headless here)
+//   handoff host -r [chat]    open one of the host's chats here (--resume)
 //   handoff mail [address]    email Claude too, through the Mail app
 //   handoff relay [setup|status|off]   run your own relay instead of ntfy.sh
 //   handoff inbox             print notes that aren't done (what /handoff:inbox runs)
@@ -43,8 +44,14 @@ const stayAwake = () => {
 function mcpArgs(note) {
   const servers = { handoff: { command: process.execPath, args: [SERVER] } }
   if (screenOn() && (!note || note.screen !== false)) servers.screen = { command: process.execPath, args: [SCREEN_SERVER] }
-  return ['--mcp-config', JSON.stringify({ mcpServers: servers })]
+  return ['--mcp-config', JSON.stringify({ mcpServers: servers }), ...(deskhandOn() && note?.screen !== false ? ['--append-system-prompt', DESKHAND_PROMPT] : [])]
 }
+// With the Deskhand extra (`handoff extras install deskhand`), its `computer` tool is the one to use for the screen:
+// it lifts the fake lock screen first (the hook), and it has its own screenshots.
+const deskhandOn = () => extras().deskhand === true
+const DESKHAND_PROMPT = "For anything on this Mac's screen, always use the `computer` tool (Deskhand): its screenshot action for " +
+  'pictures of the screen, and its clicks, typing and keys to use apps. Don\'t use screencapture or the screen_* tools for that. ' +
+  'For a screenshot to send to the watch, save it with screencapture right after a computer screenshot.'
 // Custom channels need the development flag until Handoff is on Anthropic's approved list.
 const CHANNEL_ARGS = ['--dangerously-load-development-channels', 'server:handoff']
 
@@ -167,6 +174,10 @@ if (cmd === 'start') {
     console.log('Unpaired. This Mac no longer gets notes from your watch. Your notes are still in ~/.claude-watch-notes.\n' +
       'On the watch, tap Settings, then Unpair. To pair again, open Hand-Off and run: handoff pair CODE')
   }
+} else if (cmd === 'host' && (rest[0] === '--resume' || rest[0] === '-r')) {
+  hostResume(rest.slice(1).join(' '))
+} else if (cmd === 'host' && !rest.length && process.stdin.isTTY && process.stdout.isTTY) {
+  hostMenu()
 } else if (cmd === 'host') {
   host(path.resolve(rest[0] || process.cwd()))
 } else if (cmd === 'lab' && rest[0] === 'screen-control') { // the old name for `handoff extras install screen`
@@ -196,7 +207,10 @@ if (cmd === 'start') {
     --name <name>           The chat's name on the watch (default: this folder's name)
   handoff host [folder]     Let the watch start new chats: lists the projects in folder
                             (default: this one) on the watch and opens a Terminal window
-                            running handoff start in the one you pick
+                            running handoff start in the one you pick. With no folder it
+                            asks first: just host, or host and start or open a chat here
+  handoff host --resume [chat], -r   Open a Handoff chat here (from host or start), listening for
+                            the watch again (lists them if no name)
   handoff mail [address]    Email Claude too: notes you email yourself at you+claude@…
                             go to your handoff start sessions, and the summary comes back
                             as a reply. Uses the Mail app; keep this running. Only that
@@ -323,6 +337,117 @@ function sendToSimulators(code) {
 //   - for {stop} requests (Stop on the watch), stops the note that chat is running;
 //   - takes notes addressed to its chats from the main topic and runs them, one at a time per chat.
 // Paths are relative to `root`; anything that resolves outside it (.., symlinks) is refused.
+// `handoff host` on its own, in a Terminal: just host, or host and also start or open a chat here. Then the host
+// runs in the background (its output in ~/.claude-watch-notes/host.log) and stops with the chat; if a host is
+// already running somewhere, that one does the hosting. `handoff host FOLDER`, or no Terminal, just hosts.
+async function hostMenu() {
+  console.log(`Handoff host: what would you like?
+  1. Just host (the watch can start chats in the projects in this folder)
+  2. Host, and start a new chat here
+  3. Host, and open one of your chats here`)
+  const { createInterface } = await import('node:readline/promises')
+  const rl = createInterface({ input: process.stdin, output: process.stdout })
+  let answer
+  try { answer = (await rl.question('1, 2 or 3? [1] ')).trim() || '1' } catch { process.exit(0) } // Ctrl+D
+  rl.close()
+  if (answer === '1') return host(process.cwd())
+  if (answer !== '2' && answer !== '3') { console.error('Pick 1, 2 or 3.'); process.exit(1) }
+  const self = fileURLToPath(import.meta.url)
+  let others = []
+  try { others = execFileSync('pgrep', ['-f', 'node .*handoff(\\.mjs)? host'], { encoding: 'utf8' }).split('\n').filter(p => p && Number(p) !== process.pid) } catch {}
+  if (others.length) console.log('A host is already running, so that one keeps hosting.\n')
+  else {
+    const log = fs.openSync(path.join(DIR, 'host.log'), 'a')
+    // Its own process group, so Ctrl+C in the chat (Claude's own key) doesn't reach it. We stop it when the chat ends.
+    const bg = spawn(process.execPath, [self, 'host', process.cwd()], { stdio: ['ignore', log, log], detached: true })
+    process.on('exit', () => { try { bg.kill('SIGTERM') } catch {} })
+    process.on('SIGINT', () => {}) // the chat's, not ours: wait for it to end
+    for (const sig of ['SIGTERM', 'SIGHUP']) process.on(sig, () => process.exit(128 + os.constants.signals[sig]))
+    console.log(`Hosting in the background while you're in the chat (log: ${path.join(DIR, 'host.log').replace(os.homedir(), '~')}).\n`)
+  }
+  if (answer === '2') run(process.execPath, [self, 'start'], { stdio: 'inherit' })
+  else hostResume('')
+}
+
+// `handoff host --resume [chat]` (or -r): open a Handoff chat here, to see what it did or carry on yourself. With
+// no name it lists them, newest first, and asks which: the host's chats and the `handoff start` ones (with or
+// without --resume). Those open with `handoff start --resume`, so they hear the watch again.
+async function hostResume(name) {
+  let hostChats = {}
+  try { hostChats = JSON.parse(fs.readFileSync(path.join(DIR, 'host-chats.json'), 'utf8')) } catch {}
+  const list = Object.entries(hostChats).filter(([, c]) => c.started)
+    .map(([n, c]) => ({ name: n, dir: c.dir, session: c.session, at: Date.parse(c.lastUsed || 0), host: true }))
+  const ofHost = new Set(list.map(c => c.session))
+  for (const c of recentHandoffChats(20)) if (!ofHost.has(c.session)) list.push(c)
+  list.sort((a, b) => b.at - a.at)
+  if (!list.length) { console.error('No chats yet.'); process.exit(1) }
+  let chat
+  if (!name) {
+    list.forEach((c, i) => console.log(`  ${String(i + 1).padStart(2)}. ${c.name}  ${c.host ? '[host] ' : ''}(${c.dir.replace(os.homedir(), '~')}, ${new Date(c.at).toLocaleString()})`))
+    const { createInterface } = await import('node:readline/promises')
+    const rl = createInterface({ input: process.stdin, output: process.stdout })
+    try { name = (await rl.question('Which chat? ')).trim() } catch { process.exit(0) } // Ctrl+D
+    rl.close()
+    chat = list[Number(name) - 1]
+  }
+  chat ??= list.find(c => c.name === name) ?? list.find(c => c.name.toLowerCase() === name.toLowerCase()) ?? list.find(c => c.session === name)
+  if (!chat) { console.error(`No chat called "${name}". Run handoff host -r to see them.`); process.exit(1) }
+  if (!fs.existsSync(chat.dir)) { console.error(`Its folder is gone: ${chat.dir}`); process.exit(1) }
+  if (chat.host) {
+    console.log(`Opening "${chat.name}" in ${chat.dir}. If the host gets a note for it meanwhile, it runs in the same chat;\n` +
+      'what you both say ends up in it.\n')
+    run('claude', ['--resume', chat.session, ...mcpArgs()], { stdio: 'inherit', cwd: chat.dir })
+  } else {
+    console.log(`Opening "${chat.name}" in ${chat.dir}, listening for the watch (handoff start --resume).` +
+      ' If it is still open somewhere else, close that one.\n')
+    run(process.execPath, [fileURLToPath(import.meta.url), 'start', '--resume', chat.session], { stdio: 'inherit', cwd: chat.dir })
+  }
+}
+
+// Your most recent Handoff chats from ~/.claude/projects: the ones Handoff's server was in (only `handoff start` and
+// `handoff host` add it, so their transcripts name its tools), with each one's folder, title (the one you gave it,
+// or Claude's) and when it was last used. Read a megabyte at a time, and only until it's clear: they can be big.
+function recentHandoffChats(count) {
+  const root = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects')
+  const files = []
+  try {
+    for (const d of fs.readdirSync(root)) {
+      let names = []
+      try { names = fs.readdirSync(path.join(root, d)) } catch {}
+      for (const f of names) {
+        if (!f.endsWith('.jsonl')) continue
+        const file = path.join(root, d, f)
+        try { files.push({ file, at: fs.statSync(file).mtimeMs }) } catch {}
+      }
+    }
+  } catch { return [] }
+  const field = (text, key) => [...text.matchAll(new RegExp(`"${key}":"((?:[^"\\\\]|\\\\.)*)"`, 'g'))].pop()?.[1]
+  const chats = []
+  for (const { file, at } of files.sort((a, b) => b.at - a.at).slice(0, 200)) {
+    if (chats.length >= count) break
+    let fd
+    try {
+      fd = fs.openSync(file, 'r')
+      const buf = Buffer.alloc(1 << 20)
+      let pos = 0, n, handoff = false, cwd, title, aiTitle, carry = ''
+      while ((n = fs.readSync(fd, buf, 0, buf.length, pos)) > 0) {
+        pos += n
+        const text = carry + buf.toString('utf8', 0, n)
+        handoff ||= text.includes('mcp__handoff__')
+        cwd ??= field(text, 'cwd')
+        title = field(text, 'customTitle') ?? title
+        aiTitle = field(text, 'aiTitle') ?? aiTitle
+        carry = text.slice(-4096)
+      }
+      if (!handoff || !cwd) continue
+      const dir = JSON.parse(`"${cwd}"`)
+      const name = title ?? aiTitle
+      chats.push({ name: name ? JSON.parse(`"${name}"`) : path.basename(dir), dir, session: path.basename(file, '.jsonl'), at })
+    } catch {} finally { if (fd !== undefined) fs.closeSync(fd) }
+  }
+  return chats
+}
+
 function host(root) {
   if (!fs.existsSync(root)) { console.error(`No such folder: ${root}`); process.exit(1) }
   root = fs.realpathSync(root)
@@ -972,7 +1097,7 @@ function extrasCommand(sub, name, ...args) {
   const COVER_LABEL = 'com.handoff.cover'
   const COVER_PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', `${COVER_LABEL}.plist`)
   const LIFT = `"${COVER}" lift 120`
-  const LIFT_TOOLS = 'mcp__computer__computer|mcp__screen__.*'
+  const LIFT_TOOLS = 'mcp__computer__computer|mcp__screen__.*|Bash' // Bash: only screencapture lifts it (cover lift checks)
   const LIDWAKE = '/usr/local/bin/lidwake'
   const saveExtras = more => {
     fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
@@ -1004,6 +1129,7 @@ function extrasCommand(sub, name, ...args) {
   const liftHook = on => settings(s => {
     const pre = ((s.hooks ??= {}).PreToolUse ??= [])
     const ours = h => h.hooks?.some(x => x.command === LIFT)
+    for (const h of pre) if (on && ours(h)) h.matcher = LIFT_TOOLS // an older install's matcher
     if (on && !pre.some(ours)) pre.push({ matcher: LIFT_TOOLS, hooks: [{ type: 'command', command: LIFT }] })
     if (!on) s.hooks.PreToolUse = pre.filter(h => !ours(h))
     if (!s.hooks.PreToolUse.length) delete s.hooks.PreToolUse
@@ -1018,7 +1144,7 @@ function extrasCommand(sub, name, ...args) {
 
   const deskhandApp = () => ['/Applications/Deskhand.app', path.join(os.homedir(), 'Applications', 'Deskhand.app')].find(a => fs.existsSync(a))
   const coverRunning = () => sh('launchctl', ['print', `gui/${uid}/${COVER_LABEL}`])?.includes('state = running') ?? false
-  const deskhandOn = () => (sh('claude', ['mcp', 'get', 'computer']) ?? '').includes('Deskhand')
+  const deskhandAdded = () => (sh('claude', ['mcp', 'get', 'computer']) ?? '').includes('Deskhand')
 
   const install = {
     screen() { screenControl('on') },
@@ -1033,14 +1159,16 @@ function extrasCommand(sub, name, ...args) {
         console.log(`Put Deskhand in ${app}.`)
       }
       const bin = path.join(app, 'Contents', 'MacOS', 'Deskhand')
-      if (!deskhandOn()) {
+      if (!deskhandAdded()) {
         sh('claude', ['mcp', 'remove', '--scope', 'user', 'computer'])
         if (sh('claude', ['mcp', 'add', '--scope', 'user', 'computer', '--', bin, '--mcp']) === null) {
           console.error("Couldn't add it to Claude Code. Is `claude` installed? Then: handoff extras install deskhand"); process.exit(1)
         }
       }
       allow('mcp__computer__computer', true)
-      console.log('Deskhand is Claude\'s `computer` tool in every Claude Code chat (new chats; restart running ones).\n' +
+      saveExtras({ deskhand: true })
+      console.log('Deskhand is Claude\'s `computer` tool in every Claude Code chat (new chats; restart running ones), and\n' +
+        'the chats Handoff opens are told to use it for anything on the screen.\n' +
         'macOS asks first: allow the app you run Claude in (Terminal, iTerm...) under Accessibility and\n' +
         'Screen & System Audio Recording in System Settings > Privacy & Security.')
     },
@@ -1050,9 +1178,14 @@ function extrasCommand(sub, name, ...args) {
       fs.mkdirSync(path.join(DIR, 'cover'), { recursive: true, mode: 0o700 })
       console.log('Building the fake lock screen...')
       try {
-        execFileSync('clang', ['-fobjc-arc', '-O2', ...['AppKit', 'CoreGraphics', 'IOKit', 'OpenDirectory', 'QuartzCore'].flatMap(f => ['-framework', f]),
+        execFileSync('clang', ['-fobjc-arc', '-O2', ...['AppKit', 'CoreGraphics', 'IOKit', 'OpenDirectory', 'QuartzCore', 'CoreImage', 'ScreenCaptureKit'].flatMap(f => ['-framework', f]),
           src('cover/cover.m'), '-o', COVER], { stdio: 'inherit' })
       } catch { console.error("Couldn't build it. It needs Apple's command line tools: xcode-select --install"); process.exit(1) }
+      // Signed with your Apple Development certificate if you have one: then macOS's Accessibility OK
+      // survives the next build. Without one it's signed ad hoc, and each build needs a new OK.
+      const identity = (sh('security', ['find-identity', '-v', '-p', 'codesigning']) ?? '').match(/^\s*\d+\) ([0-9A-F]{40}) "Apple Development/m)?.[1]
+      const signed = identity && sh('codesign', ['--force', '--sign', identity, '--identifier', COVER_LABEL, COVER]) !== null
+      if (!signed) sh('codesign', ['--force', '--sign', '-', '--identifier', COVER_LABEL, COVER])
       fs.mkdirSync(path.dirname(COVER_PLIST), { recursive: true })
       fs.writeFileSync(COVER_PLIST, `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1072,8 +1205,8 @@ function extrasCommand(sub, name, ...args) {
       console.log('\nThe fake lock screen is on. Your Mac no longer locks for real: when the lid closes, or after 5 minutes\n' +
         'with nobody using it and nothing playing, this covers the screen instead. Your Mac password opens it\n' +
         '(macOS checks it; it is never stored). Claude lifts it while it uses the screen.\n' +
-        'It is weaker than the real lock, on purpose. Two ways past it if it ever breaks:\n' +
-        '  Ctrl+Option+Cmd+Shift+U, or Force Quit (Cmd+Option+Esc)\n' +
+        'It is weaker than the real lock, on purpose. A way past it if it ever breaks:\n' +
+        '  Ctrl+Option+Cmd+Shift+U (Force Quit is switched off while it covers)\n' +
         'Try it: handoff extras cover test    Picture: handoff extras cover wallpaper desktop|<image>|none')
       askForAccessibility('cover (so it can take the keyboard)')
       sh('open', ['-R', COVER])
@@ -1102,8 +1235,9 @@ function extrasCommand(sub, name, ...args) {
   const remove = {
     screen() { screenControl('off') },
     deskhand() {
-      if (deskhandOn()) sh('claude', ['mcp', 'remove', '--scope', 'user', 'computer'])
+      if (deskhandAdded()) sh('claude', ['mcp', 'remove', '--scope', 'user', 'computer'])
       allow('mcp__computer__computer', false)
+      saveExtras({ deskhand: undefined })
       const ours = extras().deskhandApp
       if (ours) { fs.rmSync(ours, { recursive: true, force: true }); saveExtras({ deskhandApp: undefined }) }
       console.log('Deskhand is no longer a Claude Code tool.' + (ours ? '' : ' The app itself is still where you put it.'))
@@ -1137,8 +1271,8 @@ function extrasCommand(sub, name, ...args) {
     }
   } else if (sub === 'cover' && name === 'test') {
     if (!fs.existsSync(COVER)) { console.error('Install it first: handoff extras install cover'); process.exit(1) }
-    console.log('Showing the fake lock screen for up to 60 seconds. Your password, Ctrl+Option+Cmd+Shift+U\n' +
-      'or Force Quit (Cmd+Option+Esc) closes it.')
+    console.log('Showing the fake lock screen for up to 60 seconds. Your password or\n' +
+      'Ctrl+Option+Cmd+Shift+U closes it.')
     run(COVER, ['test'], { stdio: 'inherit' })
   } else if (sub === 'cover' && name === 'restart') {
     if (!fs.existsSync(COVER_PLIST)) { console.error('Install it first: handoff extras install cover'); process.exit(1) }
@@ -1164,12 +1298,24 @@ function extrasCommand(sub, name, ...args) {
     }
     console.log(choice === 'none' ? 'The fake lock screen is plain dark grey again.'
       : `The fake lock screen shows ${choice === 'desktop' ? 'your desktop picture' : path.basename(choice)} from the next time it covers.`)
+    if (choice === 'desktop') {
+      // A moving wallpaper (Macintosh, Aerials...) isn't a picture file, so the cover can't show it.
+      const store = sh('plutil', ['-p', path.join(os.homedir(), 'Library/Application Support/com.apple.wallpaper/Store/Index.plist')]) ?? ''
+      const moving = [...store.matchAll(/"Provider" => "([^"]+)"/g)].map(m => m[1]).filter(p => !/image|default/i.test(p))
+      if (moving.length) {
+        console.log('Your wallpaper is a moving one, with no picture file: each time it covers, it takes a still of it.\n' +
+          'For that, macOS needs your OK: System Settings > Privacy & Security > Screen & System Audio Recording is opening,\n' +
+          'with cover in a Finder window. Drag it into the list and switch it on. Until then it stays grey.')
+        sh('open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'])
+        sh('open', ['-R', COVER])
+      }
+    }
   } else if (!sub || sub === 'status') {
     const e = extras()
     const yes = b => (b ? 'on ' : 'off')
     console.log(`Handoff extras (handoff extras install|remove NAME, or all):
   screen     ${yes(e.screen === true)}  Handoff's screen tools for the chats it opens
-  deskhand   ${yes(deskhandOn())}  Deskhand by Karam Lamba as Claude's computer tool
+  deskhand   ${yes(deskhandOn() && deskhandAdded())}  Deskhand by Karam Lamba as Claude's computer tool
   cover      ${yes(fs.existsSync(COVER_PLIST))}  fake lock screen${fs.existsSync(COVER_PLIST) ? ` (${coverRunning() ? 'running' : 'not running'}; picture: ${e.coverWallpaper ? (e.coverWallpaper === 'desktop' ? 'desktop' : path.basename(e.coverWallpaper)) : 'none'})` : ''}
   lidwake    ${yes(fs.existsSync(LIDWAKE) && e.lidwake === true)}  LidWake (aaryanbindage): runs with the lid closed while Handoff does (to 10% battery)
 

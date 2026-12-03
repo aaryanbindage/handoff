@@ -13,6 +13,9 @@ of ours covers every display and takes the keyboard and mouse.
     handoff extras remove cover                        # the real lock comes back
 
 - **It opens with your real Mac password.** macOS checks it (OpenDirectory); it's never stored.
+- **Switch User** (when the Mac has other accounts) shows everyone's picture. Picking another account asks
+  for that account's password, checked by macOS; only a right one goes on to macOS's login window,
+  where they pick their account and type the password once more (macOS doesn't let apps pick it for them). Pressing buttons gets nobody anywhere, and Claude keeps the screen until then.
 - **Claude lifts it** while it uses the screen: a Claude Code hook runs `cover lift 120` before each
   `computer` or `screen` action, so it stays up for 2 minutes after the last one.
 - **With the lid closed** a MacBook has no screen to show, so it makes one in software (as Sidecar does).
@@ -21,7 +24,7 @@ of ours covers every display and takes the keyboard and mouse.
 It's weaker than the real lock, on purpose, so you can never get stuck behind it:
 
 - **Ctrl+Option+Cmd+Shift+U** gets past it without the password.
-- **Force Quit** (Cmd+Option+Esc) gets past it.
+- **Force Quit** (Cmd+Option+Esc) is switched off while it's up.
 - If it stops responding for 15 seconds, it quits by itself.
 
 It needs **Accessibility** (System Settings > Privacy & Security) to take the keyboard when macOS doesn't
