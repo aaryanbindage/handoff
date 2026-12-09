@@ -8,7 +8,7 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     MARKETING_VERSION: "1.5"
-    CURRENT_PROJECT_VERSION: "10"
+    CURRENT_PROJECT_VERSION: "11"
     # Size/speed for SE 3 (S10, 40/44mm)
     SWIFT_OPTIMIZATION_LEVEL: -Osize
     SWIFT_COMPILATION_MODE: wholemodule
@@ -41,6 +41,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: Hand-Off
         INFOPLIST_KEY_WKWatchOnly: YES
         INFOPLIST_KEY_WKApplication: YES
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Hand-Off records sounds you choose to send to Claude."
         # Uses only Apple's encryption (CryptoKit, HTTPS), which is exempt; stops App Store Connect asking on every upload.
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         CODE_SIGN_STYLE: Automatic

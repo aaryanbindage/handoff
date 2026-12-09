@@ -5986,6 +5986,266 @@
           }
         }
       }
+    },
+    "Buzz when Claude finishes a note or sends something. Off: it shows up quietly.": {
+      "localizations": {
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wibracja, gdy Claude skończy notatkę lub coś wyśle. Wyłączone: pojawia się po cichu."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vibrieren, wenn Claude eine Notiz erledigt oder etwas sendet. Aus: es erscheint still."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vibra cuando Claude termina una nota o envía algo. Desactivado: aparece en silencio."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vibrer quand Claude termine une note ou envoie quelque chose. Désactivé : cela s’affiche sans bruit."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vibra quando Claude finisce una nota o invia qualcosa. Disattivato: appare in silenzio."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude がメモを終えたり何かを送ったりしたときに振動します。オフ: 静かに表示されます。"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vibra quando o Claude termina uma nota ou envia algo. Desativado: aparece em silêncio."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude 完成笔记或发送内容时振动。关闭：静静地显示。"
+          }
+        }
+      }
+    },
+    "Claude may see your Mac's screen and use its mouse and keyboard, if your Mac allows it (handoff lab screen-control on). For notes sent from now on.": {
+      "localizations": {
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude może widzieć ekran Maca i używać jego myszy i klawiatury, jeśli Mac na to pozwala (handoff lab screen-control on). Dla notatek wysłanych od teraz."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude darf den Bildschirm deines Macs sehen und Maus und Tastatur benutzen, wenn dein Mac es erlaubt (handoff lab screen-control on). Für Notizen ab jetzt."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude puede ver la pantalla de tu Mac y usar su ratón y teclado, si tu Mac lo permite (handoff lab screen-control on). Para las notas que envíes desde ahora."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude peut voir l'écran de votre Mac et utiliser sa souris et son clavier, si votre Mac le permet (handoff lab screen-control on). Pour les notes envoyées à partir de maintenant."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude può vedere lo schermo del Mac e usarne mouse e tastiera, se il Mac lo consente (handoff lab screen-control on). Per le note inviate da ora in poi."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac が許可していれば、Claude は Mac の画面を見てマウスとキーボードを使えます(handoff lab screen-control on)。今後送るメモから。"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O Claude pode ver a tela do seu Mac e usar o mouse e o teclado, se o Mac permitir (handoff lab screen-control on). Para notas enviadas a partir de agora."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如果你的 Mac 允许(handoff lab screen-control on),Claude 可以查看 Mac 的屏幕并使用鼠标和键盘。适用于从现在起发送的便签。"
+          }
+        }
+      }
+    },
+    "Claude sends a screenshot or clip of what it changed. For notes sent from now on.": {
+      "localizations": {
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude wysyła zrzut ekranu lub klip z tym, co zmienił. Dla notatek wysłanych od teraz."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude schickt einen Screenshot oder Clip von dem, was es geändert hat. Für Notizen ab jetzt."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude envía una captura o un clip de lo que cambió. Para las notas que envíes desde ahora."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude envoie une capture ou un clip de ce qu'il a changé. Pour les notes envoyées à partir de maintenant."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude invia uno screenshot o un clip di ciò che ha cambiato. Per le note inviate da ora in poi."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude が変更した内容のスクリーンショットやクリップを送ります。今後送るメモから。"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "O Claude envia uma captura ou um clipe do que mudou. Para notas enviadas a partir de agora."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude 会发送它所改动内容的截图或片段。适用于从现在起发送的便签。"
+          }
+        }
+      }
+    },
+    "Computer use": {
+      "localizations": {
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Używanie komputera"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computersteuerung"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uso del ordenador"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contrôle de l'ordinateur"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uso del computer"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンピュータの操作"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uso do computador"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用电脑"
+          }
+        }
+      }
+    },
+    "Notifications": {
+      "localizations": {
+        "pl": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Powiadomienia"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mitteilungen"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notificaciones"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notifications"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notifiche"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通知"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notificações"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通知"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -7,12 +7,13 @@
 //   handoff unpair            forget the watch this Mac is paired with
 //   handoff start [--name N] [args...]   start Claude Code listening for ideas
 //   handoff host [folder]     let the watch start chats in folder's projects (run headless here)
+//   handoff host 1|2|3        the menu's choice up front: just host, also start a chat, or open one
 //   handoff host -r [chat]    open one of the host's chats here (--resume)
 //   handoff mail [address]    email Claude too, through the Mail app
 //   handoff relay [setup|status|off]   run your own relay instead of ntfy.sh
 //   handoff inbox             print notes that aren't done (what /handoff:inbox runs)
 //   handoff done <id> <summary> [--suggestion S] [--image FILE]   mark a note done
-//   handoff extras [install|remove NAME]   optional Mac extras (extras/): screen, deskhand, cover, lidwake
+//   handoff extras [install|remove NAME]   optional Mac extras (extras/): screen, deskhand, cover, lidwake, whisper
 
 import { spawn, execFile, execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
@@ -21,7 +22,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { CONFIG, DIR, NOTES, OWN_RELAY, alive, ownRelay, events, noteFile, open, readConfig, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from '../server/relay.mjs'
+import { CONFIG, DIR, NOTES, OWN_RELAY, alive, ownRelay, events, noteFile, open, readConfig, RESCUED, housekeeping, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from '../server/relay.mjs'
 
 const SERVER = fileURLToPath(new URL('../server/handoff.mjs', import.meta.url))
 
@@ -113,6 +114,37 @@ function lidAwake() {
   return (lidAwakeState = true)
 }
 
+// Transcribing recordings from the watch (server/relay.mjs transcribe) needs whisper-cpp and a speech
+// model. Handoff sets them up itself: in the background the first time `start`, `host` or `pair` runs
+// (tried again a day later if it failed), or in front with `handoff extras install whisper`.
+const WHISPER_DIR = path.join(DIR, 'whisper')
+const WHISPER_MODEL = 'ggml-small.bin' // multilingual (Polish too), 466 MB
+const whisperCli = () => ['/opt/homebrew/bin/whisper-cli', '/usr/local/bin/whisper-cli'].find(f => fs.existsSync(f))
+const brewPath = () => ['/opt/homebrew/bin/brew', '/usr/local/bin/brew'].find(f => fs.existsSync(f))
+const whisperReady = () => !!whisperCli() && fs.existsSync(path.join(WHISPER_DIR, WHISPER_MODEL))
+function whisperScript() {
+  const brew = brewPath()
+  const model = path.join(WHISPER_DIR, WHISPER_MODEL)
+  return [
+    `mkdir -p '${WHISPER_DIR}'`,
+    whisperCli() ? null : `'${brew}' install whisper-cpp`,
+    fs.existsSync(model) ? null : `curl -fL --progress-bar -o '${model}.part' https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${WHISPER_MODEL} && mv '${model}.part' '${model}'`,
+  ].filter(Boolean).join(' && ')
+}
+function ensureWhisper() {
+  if (process.platform !== 'darwin' || whisperReady() || !brewPath() || extras().whisper === false || process.env.CLAUDE_WATCH_NOTES_NO_WHISPER) return
+  const tried = path.join(WHISPER_DIR, 'tried')
+  try { if (Date.now() - fs.statSync(tried).mtimeMs < 86_400_000) return } catch {}
+  fs.mkdirSync(path.join(DIR, 'logs'), { recursive: true, mode: 0o700 })
+  fs.mkdirSync(WHISPER_DIR, { recursive: true, mode: 0o700 })
+  fs.writeFileSync(tried, '')
+  const log = fs.openSync(path.join(DIR, 'logs', 'whisper.log'), 'a')
+  spawn('/bin/sh', ['-c', whisperScript()], { detached: true, stdio: ['ignore', log, log] }).unref()
+  console.log('Setting up transcription of the sounds you record on the watch, in the background (whisper-cpp\n' +
+    'and a 466 MB speech model). Log: ~/.claude-watch-notes/logs/whisper.log\n')
+}
+if (['start', 'host', 'pair'].includes(cmd)) ensureWhisper()
+
 if (cmd === 'start') {
   // --name sets the chat's name on the watch (default: this folder's name). Everything else goes to claude.
   let name = path.basename(process.cwd())
@@ -176,6 +208,8 @@ if (cmd === 'start') {
   }
 } else if (cmd === 'host' && (rest[0] === '--resume' || rest[0] === '-r')) {
   hostResume(rest.slice(1).join(' '))
+} else if (cmd === 'host' && /^[123]$/.test(rest[0] ?? '') && rest.length === 1 && !fs.existsSync(rest[0])) {
+  hostMenu(rest[0]) // the menu's choice given up front: handoff host 2
 } else if (cmd === 'host' && !rest.length && process.stdin.isTTY && process.stdout.isTTY) {
   hostMenu()
 } else if (cmd === 'host') {
@@ -209,6 +243,8 @@ if (cmd === 'start') {
                             (default: this one) on the watch and opens a Terminal window
                             running handoff start in the one you pick. With no folder it
                             asks first: just host, or host and start or open a chat here
+  handoff host 1|2|3        The same, with the answer given: 1 just host, 2 host and start a
+                            new chat here, 3 host and open one of your chats here
   handoff host --resume [chat], -r   Open a Handoff chat here (from host or start), listening for
                             the watch again (lists them if no name)
   handoff mail [address]    Email Claude too: notes you email yourself at you+claude@…
@@ -340,16 +376,18 @@ function sendToSimulators(code) {
 // `handoff host` on its own, in a Terminal: just host, or host and also start or open a chat here. Then the host
 // runs in the background (its output in ~/.claude-watch-notes/host.log) and stops with the chat; if a host is
 // already running somewhere, that one does the hosting. `handoff host FOLDER`, or no Terminal, just hosts.
-async function hostMenu() {
-  console.log(`Handoff host: what would you like?
+async function hostMenu(choice) {
+  let answer = choice
+  if (!answer) {
+    console.log(`Handoff host: what would you like?
   1. Just host (the watch can start chats in the projects in this folder)
   2. Host, and start a new chat here
   3. Host, and open one of your chats here`)
-  const { createInterface } = await import('node:readline/promises')
-  const rl = createInterface({ input: process.stdin, output: process.stdout })
-  let answer
-  try { answer = (await rl.question('1, 2 or 3? [1] ')).trim() || '1' } catch { process.exit(0) } // Ctrl+D
-  rl.close()
+    const { createInterface } = await import('node:readline/promises')
+    const rl = createInterface({ input: process.stdin, output: process.stdout })
+    try { answer = (await rl.question('1, 2 or 3? [1] ')).trim() || '1' } catch { process.exit(0) } // Ctrl+D
+    rl.close()
+  }
   if (answer === '1') return host(process.cwd())
   if (answer !== '2' && answer !== '3') { console.error('Pick 1, 2 or 3.'); process.exit(1) }
   const self = fileURLToPath(import.meta.url)
@@ -488,7 +526,7 @@ function host(root) {
   // Also each chat's git status and the note it's working on, for the watch's Projects screen.
   // Checked every minute, sent when it changes (or every 15 minutes): see postChanged.
   const announce = async () => {
-    await postChanged('host', { host: hostName, root: path.basename(root), projects: projects(), chats: recentChats() })
+    await postChanged('host', { host: hostName, root: path.basename(root), projects: projects(), chats: recentChats(), files: true })
     for (const n of recentChats()) {
       if (fs.existsSync(chats[n].dir)) postChanged(`repo ${n}`, { repo: n, working: busy.get(n), ...(await gitStatus(chats[n].dir)) })
     }
@@ -567,12 +605,17 @@ function host(root) {
   subscribe('-r', () => '12h', (ev, key) => { try { if (saveSchedules(open(ev.message, key))) sweep() } catch {} })
   // Also pick up notes for our chats that a Claude Code window saved before we saw them.
   const sweep = () => {
+    housekeeping()
     runDueSchedules()
     sendRecapIfDue(r => postSide('s', r).then(res => res?.ok))
     let files = []
     try { files = fs.readdirSync(NOTES).filter(f => f.endsWith('.json')) } catch {}
     for (const f of files) {
-      try { const n = JSON.parse(fs.readFileSync(path.join(NOTES, f), 'utf8')); if (n.status === 'new' && chats[n.to]) take(n) } catch {}
+      let n
+      try { n = JSON.parse(fs.readFileSync(path.join(NOTES, f), 'utf8')) } catch { continue }
+      if (!chats[n.to]) continue
+      if (n.status === 'new') take(n)
+      else if (n.status === 'sent') reclaim(n, take) // taken by a process that died before finishing it
     }
   }
   sweep()
@@ -666,8 +709,8 @@ function host(root) {
   // Running notes: one at a time per chat, each continuing the chat's Claude Code session.
   const queues = new Map()
   const running = new Map() // chat -> its claude process
-  function take(n) {
-    if (!tryClaim(n.id)) return // another process has it
+  function take(n, gen = 0) {
+    if (!tryClaim(n.id, gen)) return // another process has it
     writeAtomic(noteFile(n.id), JSON.stringify({ ...n, status: 'sent' }, null, 2))
     queues.set(n.to, (queues.get(n.to) || Promise.resolve()).then(() => runNote(n)).catch(e => console.error(e)))
   }
@@ -679,10 +722,10 @@ function host(root) {
     busy.set(n.to, n.text.slice(0, 120))
     announce()
     console.log(`Chat "${n.to}": working on a note`)
-    const prompt = `${n.text}\n\n---\nThis is a note the user jotted on their Apple Watch (note_id=${n.id}). They are away and ` +
+    const prompt = `${n.rescued ? RESCUED : ''}${n.text}\n\n---\nThis is a note the user jotted on their Apple Watch (note_id=${n.id}). They are away and ` +
       'will not see or answer questions: do it autonomously in this project, making reasonable assumptions. If an action is ' +
       `blocked by the permission system, skip it and mention it. When finished, call watch_note_done with note_id ${n.id}, ` +
-      'a short summary, optionally a suggestion (the next prompt they would likely send)' +
+      'a short summary (one or two plain sentences: it is shown on their watch), optionally a suggestion (the next prompt they would likely send)' +
       (n.shots === false ? ' (they turned screenshots off on the watch: no image). ' : ' and, if it changed something ') +
       (n.shots === false ? '' : 'they can look at, image: the path of a small screenshot of it (PNG or JPEG under 300 KB), or of an MP4 clip if it moves (ffmpeg -y -t 6 -i VIDEO -vf "fps=30,scale=480:-2" -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart CLIP.mp4; if the watch can\'t play videos, watch_note_done says to send a GIF instead). ') +
       'If you reach a real choice only they can make, you may ask once with watch_ask (they tap an answer on the watch).'
@@ -1090,7 +1133,7 @@ function screenControl(sub, arg) {
 //   cover      a fake lock screen: the Mac never really locks, so Claude can still use the screen
 //   lidwake    LidWake (github.com/aaryanbindage/Lidwake): keeps the Mac running with the lid closed
 function extrasCommand(sub, name, ...args) {
-  const NAMES = ['screen', 'deskhand', 'cover', 'lidwake']
+  const NAMES = ['screen', 'deskhand', 'cover', 'lidwake', 'whisper']
   const src = file => fileURLToPath(new URL(`../extras/${file}`, import.meta.url))
   const uid = process.getuid?.()
   const COVER = path.join(DIR, 'bin', 'cover')
@@ -1148,6 +1191,13 @@ function extrasCommand(sub, name, ...args) {
 
   const install = {
     screen() { screenControl('on') },
+    whisper() { // set up on its own anyway (ensureWhisper); this does it now, in front
+      saveExtras({ whisper: undefined })
+      if (whisperReady()) { console.log('Transcription is set up (whisper-cpp and its model).'); return }
+      if (!whisperCli() && !brewPath()) { console.error('Install Homebrew first (brew.sh), then run this again.'); process.exit(1) }
+      execFileSync('/bin/sh', ['-c', whisperScript()], { stdio: 'inherit' })
+      console.log('Transcription is set up: sounds you record on the watch reach Claude as text too.')
+    },
     deskhand() {
       let app = deskhandApp()
       if (!app) {
@@ -1233,6 +1283,11 @@ function extrasCommand(sub, name, ...args) {
     },
   }
   const remove = {
+    whisper() {
+      fs.rmSync(WHISPER_DIR, { recursive: true, force: true })
+      saveExtras({ whisper: false }) // so it isn't set up again on its own
+      console.log('Removed the speech model, so recordings aren\'t transcribed. whisper-cpp itself stays (brew uninstall whisper-cpp).')
+    },
     screen() { screenControl('off') },
     deskhand() {
       if (deskhandAdded()) sh('claude', ['mcp', 'remove', '--scope', 'user', 'computer'])
@@ -1318,6 +1373,7 @@ function extrasCommand(sub, name, ...args) {
   deskhand   ${yes(deskhandOn() && deskhandAdded())}  Deskhand by Karam Lamba as Claude's computer tool
   cover      ${yes(fs.existsSync(COVER_PLIST))}  fake lock screen${fs.existsSync(COVER_PLIST) ? ` (${coverRunning() ? 'running' : 'not running'}; picture: ${e.coverWallpaper ? (e.coverWallpaper === 'desktop' ? 'desktop' : path.basename(e.coverWallpaper)) : 'none'})` : ''}
   lidwake    ${yes(fs.existsSync(LIDWAKE) && e.lidwake === true)}  LidWake (aaryanbindage): runs with the lid closed while Handoff does (to 10% battery)
+  whisper    ${yes(whisperReady())}  transcribes the sounds you record on the watch (set up on its own)
 
   handoff extras cover test | restart | wallpaper desktop|<image>|none`)
   } else {

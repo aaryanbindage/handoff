@@ -1,11 +1,27 @@
 # Changelog
 
-## Unreleased, with Hand-Off 1.5
+## 3.4.0 (2026-12-08), with Hand-Off 1.5
 
+Everything in this section is on the Pixel Watch (Wear OS) too, which is now version 1.5. There, Photo only shows if the watch has an app that can pick a photo, and you delete a waiting note by tapping it.
+
+- **What Claude did, under each note:** when Claude finishes a note, its short summary (a sentence or two) shows under that note in the list. Older watch apps keep working as before.
+- **Notifications switch:** Settings → **Notifications** decides whether the watch buzzes when Claude finishes a note or sends something (a summary, screenshot, question or recap). It starts **off**, so things show up quietly and you can stay focused.
+- `handoff host 1`, `2` or `3` answers the host's question (just host, host and start a chat, host and open a chat) on the command line instead of asking.
+- **Send a photo:** tap **Photo** under the note to pick one from the watch's photos. It goes with your note (or on its own), and Claude gets it as a file it can look at.
+- **Record a sound:** tap **Record sound** to record up to 2 minutes and send it with your note. The Mac transcribes it as it arrives (Handoff sets up whisper-cpp and a speech model by itself, in the background, the first time you run `handoff start`, `host` or `pair` with Homebrew installed; or now with `handoff extras install whisper`), so Claude reads what you said; with no speech in it, Claude is told it's probably a sound to identify. Claude gets the audio file too.
+- **Save to Photos:** on a screenshot or clip from Claude, tap **Save to Photos**. watchOS can't add to the photo library itself, so your Mac's Photos imports it, and iCloud Photos brings it to your iPhone.
+- **Tap to stop a clip:** full screen, tap a clip to stop it, and tap again to play it on.
+- **No more stuck notes:** a note taken by a chat that closed or crashed before finishing it went nowhere and showed as "working" forever. Now a note under 2 hours old goes to another chat (Claude is told to check whether it was already done); an older one is closed as not run, so it can't go off hours later.
+- **Deleted recurring tasks stay deleted:** the watch sent its Recurring list only when you changed it, and the relay keeps it 12 hours, so a Mac with no Handoff running then kept running deleted tasks. The watch now sends it again every 10 hours.
+- A note with a photo or recording that can't be downloaded right away is tried again for 3 hours instead of being lost, and one the relay won't take goes without its file (saying so) instead of holding up the notes after it. Swipe to delete a note that's waiting to send.
+- Photo, Record sound and Save to Photos show only once the Mac is new enough to take them. Pictures too big for the relay say so, and photos and recordings on the Mac are cleared after 30 days.
+- **Easier to tell watches apart when pairing:** `handoff pair` lists a watch by its size and two words, like "Apple Watch 46mm, Blue Otter", instead of "Apple Watch 787E". The watch's pairing screen shows the same name.
+- **Screenshots and Computer use start on:** like Suggestions, they're on until you turn them off in Settings (on the Apple Watch they started off before). The Pixel Watch has both switches now too.
+- `handoff pair` lists only watches whose pairing screen is open now, instead of every try from the last few minutes.
 - **Clips with sound:** an MP4 Claude sends keeps its sound. It plays silently in the list, and with sound when you tap it open full screen (Apple Watch and Wear OS).
 - **Clips of any size:** no more 4 MB limit with your own relay (`handoff relay setup`). Older watch apps still get clips under 4 MB; through ntfy.sh, clips stay under 1.1 MB.
 
-## Unreleased, with Hand-Off 1.4
+### Also in 3.4.0, with Hand-Off 1.4
 
 - **Video clips instead of GIFs:** when what Claude built moves, it sends a short MP4 (smooth, full color, 30 frames a second, a fraction of a GIF's size), which plays on the watch, silent and looping. Hand-Off 1.4 tells the Mac it can play them; to a watch on Hand-Off 1.3 or Wear OS, Claude still sends a GIF.
 - Deleting a screenshot no longer freezes the app, and tapping a playing clip opens it instead of the video controls.

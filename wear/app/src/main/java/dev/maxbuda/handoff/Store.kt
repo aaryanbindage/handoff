@@ -33,16 +33,30 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 // Jot ideas on your wrist; Claude Code does them while you're away.
-// By design there is no response view: you get a buzz and a checkmark, nothing to read.
-// What comes back is Claude's suggested next prompt, which you can accept with a tap,
+// There is no chat view: under each note you get a checkmark and Claude's short summary of what
+// it did, with no buzz unless Settings → Notifications is on. Also coming back: Claude's suggested next prompt, which you can accept with a tap,
 // screenshots (or GIFs) when Claude changed something you can look at, permission prompts from
 // `handoff start` chats, which you can allow or deny, a question when Claude needs you to choose,
 // and each evening a recap: the notes each chat finished that day, in your own words.
 
-data class Note(val id: String, val text: String, val ts: Long, val to: String? = null, val sent: Boolean = false) {
+data class Note(val id: String, val text: String, val ts: Long, val to: String? = null, val sent: Boolean = false,
+                val file: Attachment? = null, // a photo or recording sent with it
+                val answer: String? = null) { // Claude's summary when it finished (watch_note_done's `summary`)
     fun json(): JSONObject = JSONObject().put("id", id).put("text", text).put("ts", ts).put("to", to).put("sent", sent)
+        .put("file", file?.json()).put("answer", answer)
     companion object {
-        fun from(o: JSONObject) = Note(o.getString("id"), o.getString("text"), o.getLong("ts"), o.optStringOrNull("to"), o.optBoolean("sent"))
+        fun from(o: JSONObject) = Note(o.getString("id"), o.getString("text"), o.getLong("ts"), o.optStringOrNull("to"), o.optBoolean("sent"),
+            o.optJSONObject("file")?.let(Attachment::from), o.optStringOrNull("answer"))
+    }
+}
+
+/** A photo (JPEG) or sound recording (M4A) going with a note: its file in Store.outbox until the note is delivered. */
+data class Attachment(val file: String, val kind: String) {
+    val isPhoto get() = kind == "jpg"
+    val nameRes get() = if (isPhoto) R.string.photo else R.string.recording
+    fun json(): JSONObject = JSONObject().put("file", file).put("kind", kind)
+    companion object {
+        fun from(o: JSONObject) = Attachment(o.getString("file"), o.getString("kind"))
     }
 }
 
@@ -116,6 +130,11 @@ object Store {
     var notes by mutableStateOf(listOf<Note>()); private set
     var suggestion by mutableStateOf<Suggestion?>(null); private set
     var suggestionsOn by mutableStateOf(true); private set
+    /** Settings → Screenshots and Computer use, sent with each note (on unless turned off). */
+    var screenshotsOn by mutableStateOf(true); private set
+    var computerUseOn by mutableStateOf(true); private set
+    /** Settings → Notifications: buzz when something comes in from the Mac (off at first, to stay focused). */
+    var notificationsOn by mutableStateOf(false); private set
     /** Open Claude Code chats (`handoff start` sessions), by name. */
     var chats by mutableStateOf(listOf<String>()); private set
     /** Projects `handoff host` can start a new chat in (empty when it isn't running). */
@@ -141,6 +160,13 @@ object Store {
     /** One-tap notes (Quick reply), editable there. */
     var quickReplies by mutableStateOf(listOf<String>()); private set
     var theme by mutableStateOf(Theme.Clay); private set
+    /** A photo or recording waiting to go with the next note. */
+    var attachment by mutableStateOf<Attachment?>(null); private set
+    /**
+     * Whether the Mac takes photos, recordings and Save to Photos: an older one would turn them into
+     * empty notes. Learned from its chats' heartbeats, and remembered.
+     */
+    var macTakesFiles by mutableStateOf(false); private set
     var themedBackground by mutableStateOf(true); private set
 
     const val CHAT_WINDOW = "20m" // chats announce themselves when they change, and every 15 minutes
@@ -163,6 +189,9 @@ object Store {
         draft = prefs.getString("draft", null)?.let { JSONArray(it).strings() } ?: emptyList()
         notes = prefs.getString("notes", null)?.let { a -> JSONArray(a).objects().map(Note::from) } ?: emptyList()
         suggestionsOn = prefs.getBoolean("suggestionsOn", true)
+        screenshotsOn = prefs.getBoolean("screenshotsOn", true)
+        computerUseOn = prefs.getBoolean("computerUseOn", true)
+        notificationsOn = prefs.getBoolean("notificationsOn", false)
         suggestion = prefs.getString("suggestion", null)?.let { JSONObject(it) }
             ?.let { Suggestion(it.getString("id"), it.getString("text"), it.optStringOrNull("chat")) }
         target = prefs.getString("target", null)
@@ -173,6 +202,8 @@ object Store {
         shots = prefs.getString("shots", null)?.let { a -> JSONArray(a).objects().map(Shot::from) } ?: emptyList()
         recap = prefs.getString("recap", null)?.let { Recap.from(JSONObject(it)) }
         quickReplies = prefs.getString("quickReplies", null)?.let { JSONArray(it).strings() } ?: defaultQuickReplies()
+        attachment = prefs.getString("attachment", null)?.let { Attachment.from(JSONObject(it)) }
+        macTakesFiles = prefs.getBoolean("macTakesFiles", false)
     }
 
     fun defaultQuickReplies() = listOf(R.string.keep_going, R.string.commit_it, R.string.run_the_tests, R.string.undo_that).map(context::getString)
@@ -189,6 +220,13 @@ object Store {
         if (on) prefs.edit().putString("suggestionSince", (System.currentTimeMillis() / 1000).toString()).apply()
         else updateSuggestion(null)
     }
+
+    fun updateScreenshotsOn(on: Boolean) { screenshotsOn = on; prefs.edit().putBoolean("screenshotsOn", on).apply() }
+    fun updateComputerUseOn(on: Boolean) { computerUseOn = on; prefs.edit().putBoolean("computerUseOn", on).apply() }
+    fun updateNotificationsOn(on: Boolean) { notificationsOn = on; prefs.edit().putBoolean("notificationsOn", on).apply() }
+
+    /** Something came in from the Mac: a buzz, if Settings → Notifications is on. */
+    private fun arrived() { if (notificationsOn) Haptic.notification(context) }
 
     fun updateTarget(t: String?) { target = t; prefs.edit().putString("target", t).apply() }
 
@@ -208,9 +246,77 @@ object Store {
 
     fun send() {
         val text = draft.joinToString("\n")
-        if (text.isEmpty()) return
+        if (text.isEmpty() && attachment == null) return
         draft = emptyList()
-        enqueue(text, target)
+        val file = attachment
+        updateAttachment(null)
+        enqueue(text, target, file)
+    }
+
+    // ----- photos and recordings -----
+
+    private val outbox by lazy { java.io.File(context.filesDir, "outbox").apply { mkdirs() } }
+    fun fileOf(a: Attachment) = java.io.File(outbox, a.file)
+
+    /**
+     * The most a photo, recording or Save to Photos can be: it's sent sealed and base64'd twice (about
+     * 1.8 times as big), through ntfy.sh under about 1.1 MB, through your own relay under 24 MB.
+     */
+    val sendLimit: Int get() = if (pairing?.topicURL?.startsWith(Relay.base) != false) 600 * 1024 else 12 * 1024 * 1024
+
+    /** Puts a photo (JPEG) or recording (M4A) with the next note, in place of any before it. False if it's too big. */
+    fun attach(bytes: ByteArray, kind: String): Boolean {
+        removeAttachment()
+        if (bytes.size > sendLimit) return false
+        val a = Attachment("${UUID.randomUUID()}.$kind", kind)
+        if (runCatching { fileOf(a).writeBytes(bytes) }.isFailure) return false
+        updateAttachment(a)
+        Haptic.success(context)
+        return true
+    }
+
+    /** Like attach(bytes, kind), for a file already on disk (a recording): moved, not read and written again. */
+    fun attach(moving: java.io.File, kind: String): Boolean {
+        removeAttachment()
+        if (moving.length() > sendLimit) return false
+        val a = Attachment("${UUID.randomUUID()}.$kind", kind)
+        if (!moving.renameTo(fileOf(a))) return false
+        updateAttachment(a)
+        Haptic.success(context)
+        return true
+    }
+
+    fun removeAttachment() {
+        attachment?.let { fileOf(it).delete() }
+        updateAttachment(null)
+    }
+
+    private fun updateAttachment(a: Attachment?) { attachment = a; prefs.edit().putString("attachment", a?.json()?.toString()).apply() }
+
+    /** A picked photo, made small enough for the relay: a JPEG at most 1280 px on its longest side. */
+    suspend fun photoJPEG(uri: android.net.Uri): ByteArray? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        runCatching {
+            val bitmap = android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(context.contentResolver, uri)) { d, info, _ ->
+                val scale = minOf(1f, 1280f / maxOf(info.size.width, info.size.height))
+                d.setTargetSize((info.size.width * scale).toInt().coerceAtLeast(1), (info.size.height * scale).toInt().coerceAtLeast(1))
+                d.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+            java.io.ByteArrayOutputStream().also { bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 70, it) }.toByteArray()
+        }.getOrNull()
+    }
+
+    /**
+     * Save to Photos: the picture goes to the Mac, whose Photos imports it (as on the Apple Watch, which
+     * can't add to a photo library). Returns whether it was sent.
+     */
+    suspend fun saveToPhotos(id: String): Boolean {
+        val p = pairing ?: return false
+        val bytes = kotlinx.coroutines.withContext(Dispatchers.IO) { runCatching { shotFile(id).readBytes() }.getOrNull() } ?: return false
+        if (bytes.size > sendLimit) return false
+        val o = JSONObject().put("photo", java.util.Base64.getEncoder().encodeToString(bytes)).put("pid", id).put("ts", iso(System.currentTimeMillis()))
+        val sent = Relay.send(o, p.key, p.topicURL) == 200
+        if (sent) Haptic.success(context) else Haptic.down(context)
+        return sent
     }
 
     /** Sends a quick reply as a note, to the chosen chat. */
@@ -245,9 +351,9 @@ object Store {
 
     fun dismissSuggestion() = updateSuggestion(null)
 
-    private fun enqueue(text: String, chat: String?) {
+    private fun enqueue(text: String, chat: String?, file: Attachment? = null) {
         val n = notes.toMutableList()
-        n.add(0, Note(UUID.randomUUID().toString().uppercase(), text, System.currentTimeMillis(), chat))
+        n.add(0, Note(UUID.randomUUID().toString().uppercase(), text, System.currentTimeMillis(), chat, file = file))
         // Trim history, but never drop a note that hasn't been delivered yet.
         while (n.size > KEEP) { val i = n.indexOfLast { it.sent }; if (i < 0) break; n.removeAt(i) }
         notes = n
@@ -265,6 +371,13 @@ object Store {
 
     /** Settings → Delete All History. Notes still waiting to send are kept, so no idea is lost. */
     fun clearHistory() { notes = notes.filter { !it.sent }; save() }
+
+    /** Tap a note still waiting to send, and confirm: it isn't sent. */
+    fun deleteUnsent(id: String) {
+        notes.firstOrNull { it.id == id && !it.sent }?.file?.let { fileOf(it).delete() }
+        notes = notes.filter { it.id != id || it.sent }
+        save()
+    }
 
     val pending get() = notes.count { !it.sent }
 
@@ -285,11 +398,25 @@ object Store {
     /** Returns false if a note couldn't be sent (a retry is scheduled). */
     private suspend fun deliver(): Boolean {
         val p = pairing ?: return false
-        for (note in notes.reversed().filter { !it.sent }) {
-            if (!post(note, p)) {
+        for (original in notes.reversed().filter { !it.sent }) {
+            var note = original
+            var status = post(note, p)
+            // The relay won't take its photo or recording (413: too big, or over its limits): send the
+            // note without it, saying so, rather than hold up every note after it.
+            if (status == 413 && note.file != null) {
+                val file = note.file!!
+                fileOf(file).delete()
+                val what = context.getString(file.nameRes).lowercase()
+                note = note.copy(text = listOf(note.text, context.getString(R.string.file_not_sent, what)).filter { it.isNotEmpty() }.joinToString("\n\n"), file = null)
+                notes = notes.map { if (it.id == note.id) note else it }
+                save()
+                status = post(note, p)
+            }
+            if (status != 200) {
                 scheduleRetry()
                 return false
             }
+            note.file?.let { fileOf(it).delete() } // the Mac has it now
             notes = notes.map { if (it.id == note.id) it.copy(sent = true) else it }
             save()
         }
@@ -302,12 +429,18 @@ object Store {
         SendWorker.schedule(context)
     }
 
-    private suspend fun post(note: Note, p: Pairing): Boolean {
+    /** The relay's HTTP status (200: sent), or 0 if it couldn't be reached. */
+    private suspend fun post(note: Note, p: Pairing): Int {
         val fields = JSONObject().put("id", note.id).put("t", note.text).put("ts", iso(note.ts))
         note.to?.let { fields.put("to", it) }
+        note.file?.let { f ->
+            val bytes = kotlinx.coroutines.withContext(Dispatchers.IO) { runCatching { fileOf(f).readBytes() }.getOrNull() }
+            if (bytes != null) fields.put("f", java.util.Base64.getEncoder().encodeToString(bytes)).put("fk", f.kind)
+        }
         fields.put("mp4", "1") // we play MP4 clips, so Claude may send one instead of a GIF
         fields.put("anySize", "1") // of any size
-        return Relay.publish(fields, p.key, p.topicURL) != null
+        fields.put("shots", if (screenshotsOn) "1" else "0").put("screen", if (computerUseOn) "1" else "0")
+        return Relay.send(fields, p.key, p.topicURL)
     }
 
     private fun save() {
@@ -328,6 +461,7 @@ object Store {
                 launch { checkSuggestion() }
                 launch { checkApprovals() }
                 launch { checkScreenshots() }
+                launch { syncSchedules() }
             }
         }
         refreshing = job
@@ -350,6 +484,7 @@ object Store {
         val beatWorking = mutableMapOf<String, String?>()
         val hostWorking = mutableMapOf<String, String?>()
         for (b in events.mapNotNull { it.body }) {
+            if (b.optBoolean("files") && !macTakesFiles) { macTakesFiles = true; prefs.edit().putBoolean("macTakesFiles", true).apply() }
             b.optStringOrNull("repo")?.let { repo ->
                 // From `handoff start` (git only) or `handoff host` (git, and the note it's running).
                 git[repo] = ChatStatus(branch = b.optStringOrNull("branch"), changes = b.optInt("changes"), ahead = b.optInt("ahead"))
@@ -443,7 +578,7 @@ object Store {
             open += if (b.has("q") && options != null) Approval(id, "", b.optString("question"), "", b.optStringOrNull("chat"), options)
                 else Approval(id, b.optStringOrNull("tool") ?: "a tool", b.optString("what"), b.optString("input"), b.optStringOrNull("chat"))
         }
-        if (open.any { a -> approvals.none { it.id == a.id } }) Haptic.notification(context)
+        if (open.any { a -> approvals.none { it.id == a.id } }) arrived()
         if (open != approvals) approvals = open
     }
 
@@ -487,7 +622,14 @@ object Store {
         if (suggestionsOn) events.lastOrNull { it.body?.optString("s")?.isNotEmpty() == true }?.let {
             updateSuggestion(Suggestion(it.id, it.body!!.getString("s"), it.body.optStringOrNull("chat")))
         }
-        events.mapNotNull { e -> e.body?.let(Recap::from) }.lastOrNull()?.let { updateRecap(it); Haptic.notification(context) }
+        // Claude's summary of each note it finished, shown under the note.
+        val answers = events.mapNotNull { e -> e.body?.let { b -> b.optStringOrNull("note")?.let { it to b.optString("a") } } }
+            .filter { (_, a) -> a.isNotEmpty() }.toMap()
+        if (notes.any { it.answer == null && it.id in answers }) {
+            notes = notes.map { n -> if (n.answer == null) answers[n.id]?.let { n.copy(answer = it) } ?: n else n }
+            save(); arrived()
+        }
+        events.mapNotNull { e -> e.body?.let(Recap::from) }.lastOrNull()?.let { updateRecap(it); arrived() }
     }
 
     fun updateRecap(r: Recap?) { recap = r; prefs.edit().putString("recap", r?.json()?.toString()).apply() }
@@ -521,7 +663,7 @@ object Store {
             if (runCatching { kotlinx.coroutines.withContext(Dispatchers.IO) { shotFile(shot.id).writeBytes(bytes) } }.isSuccess) got += shot
         }
         if (pairing?.topicURL != p.topicURL) return
-        if (got.isNotEmpty()) { updateShots(got + shots); Haptic.notification(context) }
+        if (got.isNotEmpty()) { updateShots(got + shots); arrived() }
         events.lastOrNull()?.let { prefs.edit().putString("screenshotSince", it.id).apply() }
     }
 
@@ -555,10 +697,13 @@ object Store {
     /**
      * Sends the whole list of recurring tasks to the Mac, sealed, on "<topic>-r", if it changed since
      * it was last sent. The newest list wins there; the relay keeps it 12 hours, the Mac the last one.
+     * Also sent again every 10 hours: a Mac with no Handoff running in those 12 hours would otherwise
+     * never hear of the change (it kept running a deleted daily task).
      */
     suspend fun syncSchedules() {
         val p = pairing ?: return
-        if (!prefs.getBoolean("schedulesUnsent", false)) return
+        val stale = System.currentTimeMillis() - prefs.getLong("schedulesSentAt", 0) > 10 * 3_600_000L
+        if (!prefs.getBoolean("schedulesUnsent", false) && !stale) return
         val sent = schedules
         val list = JSONArray(sent.map { r ->
             JSONObject().put("id", r.id).put("t", r.text).put("every", r.every.raw).put("h", r.hour).put("m", r.minute)
@@ -567,7 +712,7 @@ object Store {
         val body = JSONObject().put("schedules", list).put("ts", Instant.now().toString()) // to the millisecond
         if (Relay.publish(body, p.key, "${p.topicURL}-r") == null || pairing?.topicURL != p.topicURL) return
         if (schedules != sent) return // edited while sending: that edit's own sync sends the new list
-        prefs.edit().putBoolean("schedulesUnsent", false).apply()
+        prefs.edit().putBoolean("schedulesUnsent", false).putLong("schedulesSentAt", System.currentTimeMillis()).apply()
     }
 
     // ----- pairing -----

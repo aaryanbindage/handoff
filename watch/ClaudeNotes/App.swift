@@ -3,13 +3,14 @@ import AppIntents
 import AVFoundation
 import AVKit
 import ImageIO
+import PhotosUI
 import SwiftUI
 import WatchKit
 import WidgetKit
 
 // Jot ideas on your wrist; Claude Code does them while you're away.
-// By design there is no response view: you get a haptic and a checkmark, nothing to read.
-// What comes back is Claude's suggested next prompt, which you can accept with a tap,
+// There is no chat view: under each note you get a checkmark and Claude's short summary of what
+// it did, with no buzz unless Settings → Notifications is on. Also coming back: Claude's suggested next prompt, which you can accept with a tap,
 // screenshots (or GIFs) when Claude changed something you can look at, permission prompts from
 // `handoff start` chats, which you can allow or deny, a question when Claude needs you to choose,
 // and each evening a recap: the notes each chat finished that day, in your own words.
@@ -92,6 +93,11 @@ enum Haptic {
     static func play(_ type: WKHapticType) {
         if !quiet { WKInterfaceDevice.current().play(type) }
     }
+
+    /// Something came in from the Mac: buzzes only if Settings → Notifications is on (off at first, to stay focused).
+    static func arrived() {
+        if UserDefaults.standard.bool(forKey: "notificationsOn") { play(.notification) }
+    }
 }
 
 /// Relay that carries ciphertext between watch and Mac. Must match RELAY in server/handoff.mjs.
@@ -115,7 +121,7 @@ enum Relay {
         return URLSession(configuration: config)
     }()
 
-    /// For screenshots and GIFs, which can be a few megabytes: more time to download.
+    /// For screenshots and GIFs, which can be a few megabytes, and photos and recordings sent: more time.
     static let downloads: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 20
@@ -136,6 +142,19 @@ struct Note: Codable, Identifiable {
     let ts: Date
     var to: String? = nil // chat name; nil means any chat
     var sent = false
+    var file: Attachment? = nil // a photo or a recording sent with it
+    var answer: String? = nil // Claude's summary when it finished (watch_note_done's `summary`)
+}
+
+/// A photo or a sound recording going with a note. Its file is in Store.outbox until the note is
+/// delivered; the Mac saves it where Claude can open it.
+struct Attachment: Codable, Equatable {
+    let file: String
+    let kind: String // "jpg" or "m4a"
+    var isPhoto: Bool { kind == "jpg" }
+    var url: URL { Store.outbox.appending(path: file) }
+    var name: String { isPhoto ? String(localized: "Photo") : String(localized: "Recording") }
+    var icon: String { isPhoto ? "photo" : "waveform" }
 }
 
 /// A next prompt Claude suggested when it finished a note (watch_note_done's `suggestion`).
@@ -215,6 +234,8 @@ struct ChatStatus: Equatable {
 /// (`working`, and `repo` messages with git status); permission prompts on "<topic>-p".
 private struct BackMessage: Decodable {
     var s: String?
+    var a: String? // Claude's summary of the note `note` (on "<topic>-s")
+    var note: String?
     var i: String? // screenshot, base64 PNG, JPEG, GIF or MP4
     var recap: String? // the evening recap's day, with its lines (on "<topic>-s")
     var lines: [Recap.Line]?
@@ -238,6 +259,7 @@ private struct BackMessage: Decodable {
     var branch: String?
     var changes: Int?
     var ahead: Int?
+    var files: Bool? // the Mac takes photos, recordings and Save to Photos (plugin 3.4 and later)
 }
 
 @MainActor @Observable
@@ -271,6 +293,12 @@ final class Store {
     static func shotFile(_ id: String) -> URL { shotsFolder.appending(path: id.filter { $0.isLetter || $0.isNumber }) }
     /// This evening's recap, until dismissed or the next one comes.
     var recap: Recap? { didSet { defaults.set(try? JSONEncoder().encode(recap), forKey: "recap") } }
+    /// Whether the Mac takes photos, recordings and Save to Photos: an older one would turn them into
+    /// empty notes. Learned from its chats' heartbeats, and remembered.
+    private(set) var macTakesFiles: Bool { didSet { defaults.set(macTakesFiles, forKey: "macTakesFiles") } }
+    /// A photo or recording waiting to go with the next note.
+    var attachment: Attachment? { didSet { defaults.set(try? JSONEncoder().encode(attachment), forKey: "attachment") } }
+    nonisolated static let outbox = URL.applicationSupportDirectory.appending(path: "outbox")
     /// One-tap notes (Quick reply), editable there.
     var quickReplies: [String] { didSet { defaults.set(quickReplies, forKey: "quickReplies") } }
     static let defaultQuickReplies = [String(localized: "Keep going"), String(localized: "Commit it"),
@@ -326,6 +354,8 @@ final class Store {
         target = defaults.string(forKey: "target")
         quickReplies = defaults.stringArray(forKey: "quickReplies") ?? Self.defaultQuickReplies
         recap = (defaults.data(forKey: "recap")).flatMap { try? JSONDecoder().decode(Recap.self, from: $0) }
+        macTakesFiles = defaults.bool(forKey: "macTakesFiles")
+        attachment = (defaults.data(forKey: "attachment")).flatMap { try? JSONDecoder().decode(Attachment.self, from: $0) }
         shots = (defaults.data(forKey: "shots")).flatMap { try? JSONDecoder().decode([Shot].self, from: $0) } ?? []
         schedules = (defaults.data(forKey: "schedules")).flatMap { try? JSONDecoder().decode([Recurring].self, from: $0) } ?? []
         // Hand-Off 1.2 kept just the latest screenshot, in caches.
@@ -354,9 +384,83 @@ final class Store {
 
     func send() {
         let text = draft.joined(separator: "\n")
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty || attachment != nil else { return }
         draft = []
-        enqueue(text, to: target)
+        let file = attachment
+        attachment = nil
+        enqueue(text, to: target, file: file)
+    }
+
+    /// Puts a photo (JPEG) or a recording (M4A) with the next note, in place of any before it.
+    func attach(_ data: Data, kind: String) {
+        removeAttachment()
+        guard data.count <= sendLimit else { Haptic.play(.failure); return }
+        let a = Attachment(file: "\(UUID().uuidString).\(kind)", kind: kind)
+        try? FileManager.default.createDirectory(at: Self.outbox, withIntermediateDirectories: true)
+        guard (try? data.write(to: a.url)) != nil else { return }
+        attachment = a
+        Haptic.play(.click)
+    }
+
+    /// Like attach(_:kind:), for a file already on disk (a recording): moved, not read and written again.
+    func attach(moving file: URL, kind: String) {
+        removeAttachment()
+        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? .max
+        guard size <= sendLimit else { Haptic.play(.failure); return }
+        let a = Attachment(file: "\(UUID().uuidString).\(kind)", kind: kind)
+        try? FileManager.default.createDirectory(at: Self.outbox, withIntermediateDirectories: true)
+        guard (try? FileManager.default.moveItem(at: file, to: a.url)) != nil else { return }
+        attachment = a
+        Haptic.play(.click)
+    }
+
+    func removeAttachment() {
+        if let attachment { try? FileManager.default.removeItem(at: attachment.url) }
+        attachment = nil
+    }
+
+    /// A small picture of an image file, for a thumbnail.
+    nonisolated static func thumbnail(_ url: URL, pixels: Int) -> UIImage? {
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: pixels,
+                                        kCGImageSourceCreateThumbnailWithTransform: true]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
+    }
+
+    /// A picked photo, made small enough for the relay: a JPEG at most 1280 px on its longest side.
+    nonisolated static func photoJPEG(_ data: Data) -> Data? {
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 1280,
+                                        kCGImageSourceCreateThumbnailWithTransform: true]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? out as Data : nil
+    }
+
+    /// The most a photo, recording or Save to Photos can be: it's sent sealed and base64'd twice (about
+    /// 1.8 times as big), through ntfy.sh under about 1.1 MB, through your own relay under 24 MB.
+    var sendLimit: Int {
+        pairing?.topicURL.host == URL(string: Relay.base)?.host ? 600 * 1024 : 12 * 1024 * 1024
+    }
+
+    /// Save to Photos: watchOS can't add to the photo library, so the picture goes to the Mac, whose
+    /// Photos imports it (and iCloud Photos brings it to the iPhone). Returns whether it was sent.
+    func saveToPhotos(_ shot: Shot) async -> Bool {
+        guard let pairing else { return false }
+        let (file, limit) = (Self.shotFile(shot.id), sendLimit)
+        // Reading and encoding up to 12 MB, off the main thread.
+        let body: Data? = await Task.detached {
+            guard let bytes = try? Data(contentsOf: file), bytes.count <= limit else { return nil }
+            return try? JSONSerialization.data(withJSONObject: ["photo": bytes.base64EncodedString(), "pid": shot.id,
+                                                                "ts": Date.now.ISO8601Format()])
+        }.value
+        guard let body else { return false }
+        let sent = (try? await Ntfy.publish(body, key: SymmetricKey(data: pairing.key), to: pairing.topicURL)) != nil
+        Haptic.play(sent ? .success : .failure)
+        return sent
     }
 
     /// Siri's Tell Claude: queues the note for `chat` (default: the chosen chat) and tries to send
@@ -401,13 +505,20 @@ final class Store {
         enqueue(s.text, to: s.chat ?? target)
     }
 
-    private func enqueue(_ text: String, to chat: String?) {
-        notes.insert(Note(id: UUID(), text: text, ts: .now, to: chat), at: 0)
+    private func enqueue(_ text: String, to chat: String?, file: Attachment? = nil) {
+        notes.insert(Note(id: UUID(), text: text, ts: .now, to: chat, file: file), at: 0)
         // Trim history, but never drop a note that hasn't been delivered yet.
         while notes.count > Self.keep, let i = notes.lastIndex(where: \.sent) { notes.remove(at: i) }
         save()
         Haptic.play(.success)
         Task { await flush() }
+    }
+
+    /// Swipe on a note still waiting to send: it isn't sent.
+    func deleteUnsent(_ note: Note) {
+        if let file = note.file { try? FileManager.default.removeItem(at: file.url) }
+        notes.removeAll { $0.id == note.id && !$0.sent }
+        save()
     }
 
     /// Settings → Delete All History. Notes still waiting to send are kept, so no idea is lost.
@@ -425,7 +536,8 @@ final class Store {
             async let s: Void = checkSuggestion()
             async let a: Void = checkApprovals()
             async let i: Void = checkScreenshot()
-            _ = await (c, s, a, i)
+            async let r: Void = syncSchedules()
+            _ = await (c, s, a, i, r)
         }
         refreshing = task
         await task.value
@@ -460,6 +572,7 @@ final class Store {
                 hostChats = msg.body.gone == true ? [] : msg.body.chats ?? []
                 if let root = msg.body.root { hostRoot = root }
             }
+            if msg.body.files == true, !macTakesFiles { macTakesFiles = true }
             guard let name = msg.body.chat, !name.isEmpty else { continue }
             if msg.body.gone == true { open.remove(name) } else { open.insert(name); beatWorking[name] = msg.body.working }
         }
@@ -595,7 +708,7 @@ final class Store {
             }
         }
         if open.contains(where: { a in !approvals.contains(where: { $0.id == a.id }) }) {
-            Haptic.play(.notification)
+            Haptic.arrived()
         }
         if open != approvals { approvals = open }
     }
@@ -603,8 +716,11 @@ final class Store {
     /// Sends the whole list of recurring tasks to the Mac, sealed, on "<topic>-r", if it changed
     /// since it was last sent. The newest list wins there; the relay keeps it 12 hours, and the Mac
     /// keeps the last one it got.
+    /// Also sent again every 10 hours: the relay keeps it for 12, and a Mac with no Handoff running in
+    /// that time would otherwise never hear of the change (it kept running a deleted daily task).
     func syncSchedules() async {
-        guard let pairing, defaults.bool(forKey: "schedulesUnsent") else { return }
+        let last = defaults.object(forKey: "schedulesSentAt") as? Date ?? .distantPast
+        guard let pairing, defaults.bool(forKey: "schedulesUnsent") || Date.now.timeIntervalSince(last) > 10 * 3600 else { return }
         let sent = schedules
         let list: [[String: Any]] = sent.map { r in
             var d: [String: Any] = ["id": r.id, "t": r.text, "every": r.every.rawValue, "h": r.hour, "m": r.minute,
@@ -618,6 +734,7 @@ final class Store {
               self.pairing?.topicURL == pairing.topicURL,
               schedules == sent else { return } // edited while sending: that edit's own sync sends the new list
         defaults.set(false, forKey: "schedulesUnsent")
+        defaults.set(Date.now, forKey: "schedulesSentAt")
     }
 
     /// To the millisecond, so two quick edits to the list are told apart.
@@ -674,9 +791,17 @@ final class Store {
         if suggestionsOn, let (id, body) = messages.last(where: { $0.body.s?.isEmpty == false }) {
             suggestion = Suggestion(id: id, text: body.s!, chat: body.chat)
         }
+        var answered = false
+        for (_, body) in messages {
+            guard let a = body.a, !a.isEmpty,
+                  let i = notes.firstIndex(where: { $0.id.uuidString == body.note && $0.answer == nil }) else { continue }
+            notes[i].answer = a
+            answered = true
+        }
+        if answered { save(); Haptic.arrived() }
         if let body = messages.last(where: { $0.body.recap != nil && $0.body.lines?.isEmpty == false })?.body {
             recap = Recap(day: body.recap!, lines: body.lines!)
-            Haptic.play(.notification)
+            Haptic.arrived()
         }
     }
 
@@ -714,7 +839,7 @@ final class Store {
             images[shot.id] = image
             shots.insert(shot, at: 0)
         }
-        if !got.isEmpty { pruneShots(); Haptic.play(.notification) }
+        if !got.isEmpty { pruneShots(); Haptic.arrived() }
         if let last = events.last?.id { defaults.set(last, forKey: "screenshotSince") }
     }
 
@@ -823,11 +948,23 @@ final class Store {
     private func deliver() async -> Bool {
         guard let pairing else { return false }
         for note in notes.reversed() where !note.sent {
-            guard await Self.post(note, to: pairing) else {
+            var result = await Self.post(note, to: pairing)
+            // The relay won't take its photo or recording (too big, or over its limits): send the note
+            // without it, saying so, rather than hold up every note after it.
+            if result == .refused, let file = note.file, let i = notes.firstIndex(where: { $0.id == note.id }) {
+                try? FileManager.default.removeItem(at: file.url)
+                let text = [note.text, String(localized: "(The \(file.name.lowercased()) couldn't be sent: the relay didn't take it.)")]
+                    .filter { !$0.isEmpty }.joined(separator: "\n\n")
+                notes[i] = Note(id: note.id, text: text, ts: note.ts, to: note.to)
+                save()
+                result = await Self.post(notes[i], to: pairing)
+            }
+            guard result == .sent else {
                 if !Task.isCancelled { scheduleRetry() }
                 return false
             }
             if let i = notes.firstIndex(where: { $0.id == note.id }) { notes[i].sent = true }
+            if let file = note.file { try? FileManager.default.removeItem(at: file.url) } // the Mac has it now
             save()
         }
         return true
@@ -846,19 +983,27 @@ final class Store {
         defaults.set(try? JSONEncoder().encode(notes), forKey: "notes")
     }
 
-    nonisolated private static func post(_ note: Note, to pairing: Pairing) async -> Bool {
+    enum Posted { case sent, refused, failed }
+
+    nonisolated private static func post(_ note: Note, to pairing: Pairing) async -> Posted {
         do {
             var fields = ["id": note.id.uuidString, "t": note.text, "ts": note.ts.ISO8601Format()]
             fields["to"] = note.to
+            if let file = note.file, let bytes = try? Data(contentsOf: file.url) {
+                fields["f"] = bytes.base64EncodedString()
+                fields["fk"] = file.kind
+            }
             fields["mp4"] = "1" // we play MP4 clips, so Claude may send one instead of a GIF
             fields["anySize"] = "1" // of any size
             // Settings: both off unless turned on. The Mac sends no screenshots, and doesn't use the screen, without them.
-            fields["shots"] = UserDefaults.standard.bool(forKey: "screenshotsOn") ? "1" : "0"
-            fields["screen"] = UserDefaults.standard.bool(forKey: "computerUseOn") ? "1" : "0"
+            fields["shots"] = (UserDefaults.standard.object(forKey: "screenshotsOn") as? Bool ?? true) ? "1" : "0"
+            fields["screen"] = (UserDefaults.standard.object(forKey: "computerUseOn") as? Bool ?? true) ? "1" : "0"
             let payload = try JSONSerialization.data(withJSONObject: fields)
-            return try await Ntfy.publish(payload, key: SymmetricKey(data: pairing.key), to: pairing.topicURL) != nil
+            return try await Ntfy.publish(payload, key: SymmetricKey(data: pairing.key), to: pairing.topicURL) != nil ? .sent : .failed
+        } catch is Ntfy.Refused {
+            return .refused
         } catch {
-            return false
+            return .failed
         }
     }
 }
@@ -1052,6 +1197,8 @@ enum Ntfy {
     /// ntfy.sh refused a message because this internet connection sent its daily allowance (error
     /// 42908). Nothing gets through until it resets at midnight UTC.
     struct DailyLimit: Error, Equatable {}
+    /// The relay won't take this message at all (413: too big, or over its attachment limits).
+    struct Refused: Error {}
 
     /// When ntfy.sh's daily limits reset: the next midnight UTC.
     static var limitResets: Date {
@@ -1065,11 +1212,13 @@ enum Ntfy {
     /// the relay's daily limit is used up.
     static func publish(_ plain: Data, key: SymmetricKey, to url: URL) async throws -> String? {
         guard let sealed = try AES.GCM.seal(plain, using: key).combined else { return nil }
+        let big = sealed.count > 64 * 1024 // a photo or recording: more time to upload
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.httpMethod = "POST"
         req.httpBody = sealed.base64EncodedData()
-        let (data, res) = try await Relay.session.data(for: req)
+        let (data, res) = try await (big ? Relay.downloads : Relay.session).data(for: req)
         if (res as? HTTPURLResponse)?.statusCode == 429, String(decoding: data, as: UTF8.self).contains("42908") { throw DailyLimit() }
+        if (res as? HTTPURLResponse)?.statusCode == 413 { throw Refused() }
         guard (res as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return (try? JSONDecoder().decode(Event.self, from: data))?.id ?? ""
     }
@@ -1112,7 +1261,35 @@ struct PairView: View {
     @State private var lobby: URL?
     @State private var pick: Lobby.Pick?
     @State private var approving = false
-    private var name: String { "Apple Watch \(lobbyID.prefix(4).uppercased())" }
+    // Apps can't read the name you gave your watch, so `handoff pair` lists it by its case size and
+    // two easy words picked from lobbyID, like "Apple Watch 46mm, Blue Otter", also shown on screen here.
+    private var words: String {
+        let colors = ["Red", "Blue", "Green", "Gold", "Silver", "Purple", "Orange", "Pink",
+                      "Teal", "Coral", "Amber", "Jade", "Ruby", "Navy", "Lime", "Plum"]
+        let animals = ["Otter", "Fox", "Panda", "Tiger", "Koala", "Falcon", "Dolphin", "Owl",
+                       "Rabbit", "Lynx", "Penguin", "Bear", "Hawk", "Seal", "Wolf", "Moose"]
+        let n = Int(lobbyID.prefix(2), radix: 16) ?? 0
+        return "\(colors[n >> 4]) \(animals[n & 15])"
+    }
+    private var name: String { "Apple Watch\(Self.caseSize.map { " \($0)" } ?? ""), \(words)" }
+    @AppStorage("theme") private var theme = Theme.clay
+    private var accent: Color { theme.color }
+
+    /// The case size from the screen's width in points, like "46mm" or "Ultra" (nil if unknown).
+    private static var caseSize: String? {
+        switch Int(WKInterfaceDevice.current().screenBounds.width) {
+        case 136: "38mm"
+        case 156: "42mm"
+        case 162: "40mm"
+        case 176: "41mm"
+        case 184: "44mm"
+        case 187: "42mm"
+        case 198: "45mm"
+        case 208: "46mm"
+        case 205, 211: "Ultra"
+        default: nil
+        }
+    }
 
     var body: some View {
         if let pick { approve(pick) } else { codeList }
@@ -1168,9 +1345,13 @@ struct PairView: View {
 
     private var codeList: some View {
         List {
-            Text("On your Mac, run handoff pair and pick \(name), or type this code:")
-                .font(.footnote).foregroundStyle(.secondary)
-                .listRowBackground(Color.clear)
+            // The words are the header: it's what you look for in the Mac's list.
+            VStack(alignment: .leading, spacing: 2) {
+                Text(words).font(.title3.bold()).foregroundStyle(accent)
+                Text("On your Mac, run handoff pair and pick \(name), or type this code:")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            .listRowBackground(Color.clear)
             HStack(spacing: 6) {
                 CodeHalf(text: String(code.prefix(4)))
                 Text("–").foregroundStyle(.secondary)
@@ -1254,6 +1435,8 @@ struct EditorView: View {
     @State private var showSettings = false
     @State private var showNewChat = false
     @State private var opened: String? // what Open on computer did, shown for a moment
+    @State private var photo: PhotosPickerItem?
+    @State private var thumb: UIImage? // the attached photo, small, made once (not on every redraw)
     @AppStorage("theme") private var theme = Theme.clay
     private var accent: Color { theme.color }
 
@@ -1353,11 +1536,35 @@ struct EditorView: View {
                 }
                 .onDelete { store.draft.remove(atOffsets: $0) }
 
+                if let a = store.attachment {
+                    HStack(spacing: 7) {
+                        if a.isPhoto, let image = thumb {
+                            Image(uiImage: image).resizable().scaledToFill().frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 6))
+                        } else {
+                            Image(systemName: a.icon).foregroundStyle(accent)
+                        }
+                        Text(a.name).font(.footnote)
+                    }
+                    .swipeActions { Button("Delete", role: .destructive) { store.removeAttachment() } }
+                    .task(id: a.file) {
+                        let url = a.url
+                        thumb = a.isPhoto ? await Task.detached { Store.thumbnail(url, pixels: 72) }.value : nil
+                    }
+                }
+
                 // The field draws its own box, so it's the whole row (an icon beside it put a box in a box).
-                TextField(store.draft.isEmpty ? String(localized: "Jot an idea…") : String(localized: "Add a line…"), text: $line,
-                          prompt: Text("\(Image(systemName: store.draft.isEmpty ? "mic.fill" : "plus")) ").foregroundStyle(accent)
-                            + Text(store.draft.isEmpty ? String(localized: "Jot an idea…") : String(localized: "Add a line…")))
+                // The icon is drawn over the field, not put in its prompt: watchOS hands the prompt to the
+                // keyboard, and an image in it made the keyboard fail to open (an attachment it can't decode).
+                let prompt = store.draft.isEmpty ? String(localized: "Jot an idea…") : String(localized: "Add a line…")
+                TextField(prompt, text: $line, prompt: Text("     " + prompt))
                     .onSubmit(commitLine)
+                    .overlay(alignment: .leading) {
+                        if line.isEmpty {
+                            Image(systemName: store.draft.isEmpty ? "mic.fill" : "plus")
+                                .foregroundStyle(accent).padding(.leading, 12)
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets())
             }
@@ -1365,6 +1572,11 @@ struct EditorView: View {
             // The usual follow-ups, two taps away; only while nothing is being written.
             if store.draft.isEmpty {
                 NavigationLink { QuickReplyView() } label: { Label("Quick reply", systemImage: "bolt") }
+            }
+            // A photo or a sound for Claude, sent with the note (or on its own).
+            if store.macTakesFiles {
+                PhotosPicker(selection: $photo, matching: .images) { Label("Photo", systemImage: "photo") }
+                NavigationLink { RecordView() } label: { Label("Record sound", systemImage: "waveform") }
             }
 
             // Below the note, so on a small screen (SE 3 40mm) you can start writing without scrolling.
@@ -1377,18 +1589,26 @@ struct EditorView: View {
                     ForEach(store.notes) { note in
                         HStack(alignment: .top) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(note.text).font(.caption2).lineLimit(2)
+                                if let file = note.file {
+                                    Label(note.text.isEmpty ? file.name : note.text, systemImage: file.icon).font(.caption2).lineLimit(2)
+                                } else {
+                                    Text(note.text).font(.caption2).lineLimit(2)
+                                }
                                 HStack(spacing: 4) {
                                     if let to = note.to { Text("→ \(to)").foregroundStyle(accent).lineLimit(1) }
                                     Text(note.ts.formatted(.relative(presentation: .numeric, unitsStyle: .narrow))).foregroundStyle(.secondary)
                                 }
                                 .font(.caption2)
+                                if let answer = note.answer {
+                                    Text(answer).font(.caption2).foregroundStyle(.secondary).lineLimit(4)
+                                }
                             }
                             Spacer(minLength: 4)
                             Image(systemName: note.sent ? "checkmark.circle.fill" : "clock")
                                 .font(.caption2).foregroundStyle(note.sent ? accent : .secondary)
                                 .accessibilityLabel(note.sent ? String(localized: "Delivered") : String(localized: "Waiting to send"))
                         }
+                        .swipeActions { if !note.sent { Button("Delete", role: .destructive) { store.deleteUnsent(note) } } }
                     }
                 }
             }
@@ -1412,7 +1632,7 @@ struct EditorView: View {
         }
         // In the toolbar so it's always on screen, however long the draft gets.
         .toolbar {
-            if !store.draft.isEmpty {
+            if !store.draft.isEmpty || store.attachment != nil {
                 ToolbarItemGroup(placement: .bottomBar) {
                     Spacer()
                     // The icon gets its own color: watchOS 26 draws it in the tint, the same color as
@@ -1422,6 +1642,16 @@ struct EditorView: View {
                     }
                     .accessibilityLabel("Send to Claude")
                     .tint(accent)
+                }
+            }
+        }
+        .onChange(of: photo) {
+            guard let item = photo else { return }
+            photo = nil
+            Task {
+                guard let data = try? await item.loadTransferable(type: Data.self) else { return }
+                if let jpeg = await Task.detached(operation: { Store.photoJPEG(data) }).value { // decoding a full-size photo, off the main thread
+                    store.attach(jpeg, kind: "jpg")
                 }
             }
         }
@@ -1478,17 +1708,27 @@ struct TightLabel: LabelStyle {
     }
 }
 
-/// A screenshot from Claude, filling the screen. Tap to zoom in, then drag around it.
+/// A screenshot from Claude, filling the screen. Tap to zoom in, then drag around it. A clip plays
+/// with its sound instead: tap to stop it, and again to play it on.
 struct ScreenshotView: View {
     let picture: Picture
     @State private var zoomed = false
+    @State private var paused = false
 
     var body: some View {
         GeometryReader { geo in
             ScrollView(zoomed ? [.horizontal, .vertical] : .vertical) {
-                PictureView(picture: picture, sound: true)
+                PictureView(picture: picture, sound: true, paused: paused)
                     .frame(width: geo.size.width * (zoomed ? 2.5 : 1))
-                    .onTapGesture { withAnimation { zoomed.toggle() } }
+                    .overlay {
+                        if paused {
+                            Image(systemName: "play.fill").font(.title).padding(12).background(.black.opacity(0.5), in: Circle())
+                                .accessibilityLabel("Paused")
+                        }
+                    }
+                    .onTapGesture {
+                        if picture.video != nil { paused.toggle() } else { withAnimation { zoomed.toggle() } }
+                    }
             }
         }
         .navigationTitle("Screenshot")
@@ -1536,6 +1776,8 @@ struct ShotView: View {
     @Environment(Store.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var shipped = false
+    @State private var toPhotos = PhotoSend.idle
+    private enum PhotoSend { case idle, sending, sent, failed }
     @AppStorage("theme") private var theme = Theme.clay
 
     var body: some View {
@@ -1551,6 +1793,23 @@ struct ShotView: View {
                       systemImage: current.saved ? "bookmark.fill" : "bookmark")
             }
             .foregroundStyle(theme.color)
+            if store.macTakesFiles {
+                let tooBig = ((try? Self.size(of: current)) ?? 0) > store.sendLimit
+                let label = switch tooBig ? nil : toPhotos {
+                case nil: String(localized: "Too big for Photos")
+                case .sending: String(localized: "Sending…")
+                case .sent: String(localized: "Sent to Photos")
+                case .failed: String(localized: "Couldn't reach your Mac")
+                case .idle: String(localized: "Save to Photos")
+                }
+                Button {
+                    toPhotos = .sending
+                    Task { toPhotos = await store.saveToPhotos(current) ? .sent : .failed }
+                } label: {
+                    Label(label, systemImage: toPhotos == .sent ? "checkmark" : "photo.badge.plus")
+                }
+                .disabled(tooBig || toPhotos == .sending || toPhotos == .sent)
+            }
             if let chat = current.chat {
                 Button { store.shipIt(chat); shipped = true } label: {
                     Label(shipped ? String(localized: "Sent to \(chat)") : String(localized: "Ship it"), systemImage: "shippingbox")
@@ -1563,13 +1822,20 @@ struct ShotView: View {
                 dismiss()
                 Task { try? await Task.sleep(for: .milliseconds(400)); store.deleteShot(current) }
             }
-            if !current.saved {
+            if toPhotos == .sent {
+                Text("Your Mac adds it to Photos, and iCloud Photos brings it to your iPhone.").font(.caption2).foregroundStyle(.secondary)
+                    .listRowBackground(Color.clear)
+            } else if !current.saved {
                 Text("Save it to keep it after newer screenshots come in.").font(.caption2).foregroundStyle(.secondary)
                     .listRowBackground(Color.clear)
             }
         }
         .navigationTitle(current.chat ?? String(localized: "Screenshot"))
         .themedBackground()
+    }
+
+    private static func size(of shot: Shot) throws -> Int {
+        try Store.shotFile(shot.id).resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
     }
 }
 
@@ -1633,10 +1899,11 @@ final class Picture {
 struct PictureView: View {
     let picture: Picture
     var sound = false // an MP4's sound: only full screen, so a list of clips stays quiet
+    var paused = false // an MP4 stopped by a tap (full screen)
 
     var body: some View {
         if let video = picture.video {
-            ClipView(url: video, sound: sound)
+            ClipView(url: video, sound: sound, paused: paused)
         } else if picture.animated {
             TimelineView(.animation(minimumInterval: picture.step)) { t in
                 Image(uiImage: picture.frame(at: t.date.timeIntervalSinceReferenceDate)).resizable().scaledToFit()
@@ -1652,6 +1919,7 @@ struct PictureView: View {
 struct ClipView: View {
     let url: URL
     var sound = false
+    var paused = false
     @State private var player: AVPlayer?
     @State private var aspect: CGFloat = 1 // width / height, once the video's size is known
 
@@ -1668,14 +1936,96 @@ struct ClipView: View {
                 }
                 let player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
                 player.isMuted = !sound
+                if sound { // without an active playback session, watchOS plays a clip's sound nowhere
+                    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .default)
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                }
                 self.player = player
-                player.play()
+                if !paused { player.play() }
                 for await _ in NotificationCenter.default.notifications(named: AVPlayerItem.didPlayToEndTimeNotification, object: player.currentItem) {
                     await player.seek(to: .zero)
-                    player.play()
+                    if !paused { player.play() }
                 }
             }
-            .onDisappear { player?.pause(); player = nil }
+            .onChange(of: paused) { if paused { player?.pause() } else { player?.play() } }
+            .onDisappear {
+                player?.pause(); player = nil
+                if sound { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+            }
+    }
+}
+
+/// Records a sound for Claude (up to 2 minutes), which goes with the next note.
+struct RecordView: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var recorder: AVAudioRecorder?
+    @State private var started: Date?
+    @State private var starting = false // waiting for the microphone: a second tap mustn't start another recording
+    @State private var denied = false
+    @AppStorage("theme") private var theme = Theme.clay
+    static let limit = 120.0 // keeps it small enough for the relay
+    private var file: URL { FileManager.default.temporaryDirectory.appending(path: "recording.m4a") }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if denied {
+                Text("Hand-Off can't use the microphone. Turn it on in Settings → Privacy & Security → Microphone.")
+                    .font(.footnote).multilineTextAlignment(.center)
+            } else if let started {
+                TimelineView(.periodic(from: started, by: 1)) { t in
+                    Text(Duration.seconds(min(t.date.timeIntervalSince(started), Self.limit)).formatted(.time(pattern: .minuteSecond)))
+                        .font(.title2.monospacedDigit())
+                }
+                Button { stop(keep: true) } label: { Image(systemName: "stop.fill").font(.title2) }
+                    .accessibilityLabel("Stop recording")
+                    .tint(.red)
+            } else {
+                Button { Task { await start() } } label: { Image(systemName: "mic.fill").font(.title2).foregroundStyle(theme.onColor) }
+                    .accessibilityLabel("Start recording")
+                    .disabled(starting)
+                    .tint(theme.color)
+                Text("Records a sound to send to Claude with your next note.").font(.caption2).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .navigationTitle("Record sound")
+        .task(id: started) {
+            guard started != nil else { return }
+            try? await Task.sleep(for: .seconds(Self.limit))
+            if !Task.isCancelled { stop(keep: true) }
+        }
+        .onDisappear { stop(keep: false) }
+    }
+
+    private func start() async {
+        guard !starting, recorder == nil else { return }
+        starting = true
+        defer { starting = false }
+        guard await AVAudioApplication.requestRecordPermission() else { denied = true; return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.record, mode: .default)
+        try? session.setActive(true)
+        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 22_050, AVNumberOfChannelsKey: 1,
+                                       AVEncoderBitRateKey: 32_000]
+        guard let r = try? AVAudioRecorder(url: file, settings: settings), r.record() else { return }
+        recorder = r
+        started = .now
+        Haptic.play(.start)
+    }
+
+    private func stop(keep: Bool) {
+        guard let recorder else { return }
+        recorder.stop()
+        self.recorder = nil
+        started = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if keep {
+            store.attach(moving: file, kind: "m4a")
+            Haptic.play(.stop)
+            dismiss()
+        }
+        try? FileManager.default.removeItem(at: file) // if it wasn't moved
     }
 }
 
@@ -1932,8 +2282,9 @@ struct SettingsView: View {
     @State private var confirmClear = false
     @AppStorage("theme") private var theme = Theme.clay
     @AppStorage("themedBackground") private var themedBackground = true
-    @AppStorage("screenshotsOn") private var screenshotsOn = false
-    @AppStorage("computerUseOn") private var computerUseOn = false
+    @AppStorage("screenshotsOn") private var screenshotsOn = true
+    @AppStorage("computerUseOn") private var computerUseOn = true
+    @AppStorage("notificationsOn") private var notificationsOn = false
 
     var body: some View {
         @Bindable var store = store
@@ -1947,6 +2298,11 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.navigationLink)
                 Toggle("Background", isOn: $themedBackground)
+                Section {
+                    Toggle("Notifications", isOn: $notificationsOn)
+                } footer: {
+                    Text("Buzz when Claude finishes a note or sends something. Off: it shows up quietly.")
+                }
                 Section {
                     Toggle("Suggestions", isOn: $store.suggestionsOn)
                 } footer: {

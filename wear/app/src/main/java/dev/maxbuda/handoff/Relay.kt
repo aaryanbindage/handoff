@@ -47,7 +47,7 @@ object Relay {
     class Event(val id: String, val body: JSONObject?, val attachment: Attachment? = null)
     class Attachment(val url: String, val size: Long)
 
-    /** For screenshots and clips, which can be big: more time to download. */
+    /** For screenshots and clips, which can be big, and photos and recordings sent: more time. */
     private val downloads: OkHttpClient = http.newBuilder().readTimeout(20, TimeUnit.SECONDS).callTimeout(15, TimeUnit.MINUTES).build()
 
     /** Downloads an attachment as text (a sealed message), or null if it failed or expired. */
@@ -89,14 +89,24 @@ object Relay {
     }
 
     /** Seals and posts to the topic. Returns the relay's message id, or null if the relay didn't accept it. */
-    suspend fun publish(plain: JSONObject, key: ByteArray, url: String): String? {
-        val body = Crypto.seal(plain.toString().toByteArray(), key).toRequestBody("text/plain".toMediaType())
-        return run(http.newCall(Request.Builder().url(url).post(body).build())) { call ->
+    suspend fun publish(plain: JSONObject, key: ByteArray, url: String): String? =
+        post(plain, key, url).let { (code, id) -> if (code in 200..299) id else null }
+
+    /**
+     * Seals and posts to the topic, returning the relay's HTTP status (0 if it couldn't be reached): 413
+     * means it won't take this message at all.
+     */
+    suspend fun send(plain: JSONObject, key: ByteArray, url: String): Int = post(plain, key, url).first
+
+    /** The HTTP status (0 if unreachable) and message id. A big body (a photo or recording) gets more time. */
+    private suspend fun post(plain: JSONObject, key: ByteArray, url: String): Pair<Int, String> {
+        val sealed = Crypto.seal(plain.toString().toByteArray(), key)
+        val client = if (sealed.length > 64 * 1024) downloads else http
+        return run(client.newCall(Request.Builder().url(url).post(sealed.toRequestBody("text/plain".toMediaType())).build())) { call ->
             call.execute().use { res ->
-                if (!res.isSuccessful) null
-                else runCatching { JSONObject(res.body.string()).optString("id") }.getOrDefault("")
+                res.code to (if (res.isSuccessful) runCatching { JSONObject(res.body.string()).optString("id") }.getOrDefault("") else "")
             }
-        }
+        } ?: (0 to "")
     }
 
     /** Any request; its body if it succeeded within `waitFor` seconds, else null. */

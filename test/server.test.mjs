@@ -1,7 +1,7 @@
 // End-to-end tests for server/handoff.mjs against a mock ntfy relay.
 // Run: node --test test/
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -9,6 +9,9 @@ import path from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { startMock } from './mock-ntfy.mjs'
 import { startRelay } from '../server/relay-server.mjs'
+
+// Never set up transcription (a 466 MB download) for the throwaway Macs these tests make.
+process.env.CLAUDE_WATCH_NOTES_NO_WHISPER = '1'
 
 const SERVER = new URL('../server/handoff.mjs', import.meta.url).pathname
 const sleep = ms => new Promise(r => setTimeout(r, ms))
@@ -240,12 +243,12 @@ describe('delivery', () => {
     await post(cfg.topicURL, seal(n, cfg.key))
     await s.waitFor(pushFor(n.id))
     const r = await s.request('tools/call', { name: 'watch_note_done', arguments: { note_id: n.id, summary: 'ok', suggestion: '  add tests for it  ' } })
-    assert.match(r.result.content[0].text, /Suggestion sent/)
+    assert.match(r.result.content[0].text, /Summary and suggestion sent/)
     const evs = await (await fetch(`${cfg.topicURL}-s/json?poll=1&since=all`)).text()
-    const [ev] = evs.trim().split('\n').map(l => JSON.parse(l))
-    assert.doesNotMatch(ev.message, /add tests/) // relay only sees ciphertext
-    const got = openBox(ev.message, cfg.key)
-    assert.equal(got.s, 'add tests for it'); assert.equal(got.note, n.id)
+    const all = evs.trim().split('\n').map(l => JSON.parse(l))
+    all.forEach(ev => assert.doesNotMatch(ev.message, /add tests/)) // relay only sees ciphertext
+    const got = all.map(ev => openBox(ev.message, cfg.key)).find(m => m.note === n.id)
+    assert.equal(got.s, 'add tests for it'); assert.equal(got.a, 'ok') // the summary, shown under the note
     assert.equal(typeof got.chat, 'string')
     const saved = JSON.parse(fs.readFileSync(path.join(dir, 'notes', `${n.id}.json`), 'utf8'))
     assert.equal(saved.suggestion, 'add tests for it')
@@ -301,7 +304,7 @@ describe('delivery', () => {
     fs.writeFileSync(file, Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(100)]))
     const before = (await (await fetch(`${cfg.topicURL}-i/json?poll=1&since=all`)).text()).trim().split('\n').filter(Boolean).length
     const r = await s.request('tools/call', { name: 'watch_note_done', arguments: { note_id: n.id, summary: 'ok', image: file } })
-    assert.match(r.result.content[0].text, /Marked .* done\. Screenshots are off on the watch/)
+    assert.match(r.result.content[0].text, /Marked .* done\. Summary sent to the watch\. Screenshots are off on the watch/)
     assert.equal((await (await fetch(`${cfg.topicURL}-i/json?poll=1&since=all`)).text()).trim().split('\n').filter(Boolean).length, before)
   })
 
@@ -600,11 +603,13 @@ describe('sessions, restarts and the network', () => {
 
     const s = startServer(dir, { env: { CLAUDE_WATCH_NOTES_SWEEP_MS: '200' } })
     await s.ready
-    await s.waitFor(pushFor(exited.id)); await s.waitFor(pushFor(oldVersion.id))
+    await s.waitFor(pushFor(exited.id)); await s.waitFor(pushFor(oldVersion.id)); await s.waitFor(pushFor(exitedListener.id))
     // Rescued exactly once, even though the sweep keeps running.
     await sleep(800)
-    for (const n of [exited, oldVersion]) assert.equal(s.pushes().filter(m => m.params.meta.note_id === n.id).length, 1)
-    for (const n of [fresh, listener, exitedListener, done]) assert.equal(s.pushes().filter(m => m.params.meta.note_id === n.id).length, 0, n.text)
+    for (const n of [exited, oldVersion, exitedListener]) assert.equal(s.pushes().filter(m => m.params.meta.note_id === n.id).length, 1)
+    // A listener that exited may have done some of it: Claude is told to check first.
+    assert.match(s.pushes().find(pushFor(exitedListener.id)).params.content, /^A chat took this note earlier and closed before finishing it/)
+    for (const n of [fresh, listener, done]) assert.equal(s.pushes().filter(m => m.params.meta.note_id === n.id).length, 0, n.text)
     assert.ok(fs.existsSync(path.join(notes, `${exited.id}.claim.1`)))
     await s.stop()
   })
@@ -686,17 +691,22 @@ describe('sessions, restarts and the network', () => {
     await a.stop(); await b.stop()
   })
 
-  test('restart does not re-deliver handled notes', async () => {
+  test('restart does not re-deliver finished notes; an unfinished one comes back once, flagged', async () => {
     const dir = tmpDir(); const cfg = pairDir(dir)
     let s = startServer(dir); await s.ready; await connected(cfg.topic)
-    const n = note('once only')
-    await post(cfg.topicURL, seal(n, cfg.key))
-    await s.waitFor(pushFor(n.id)); await s.stop()
-    s = startServer(dir); await s.ready; await connected(cfg.topic)
+    const n = note('once only'), open = note('left unfinished')
+    await post(cfg.topicURL, seal(n, cfg.key)); await post(cfg.topicURL, seal(open, cfg.key))
+    await s.waitFor(pushFor(n.id)); await s.waitFor(pushFor(open.id))
+    const f = path.join(dir, 'notes', `${n.id}.json`)
+    fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, 'utf8')), status: 'done' }))
+    await s.stop()
+    s = startServer(dir, { env: { CLAUDE_WATCH_NOTES_SWEEP_MS: '200' } }); await s.ready; await connected(cfg.topic)
     const n2 = note('after restart')
     await post(cfg.topicURL, seal(n2, cfg.key))
-    await s.waitFor(pushFor(n2.id))
+    await s.waitFor(pushFor(n2.id)); await s.waitFor(pushFor(open.id))
+    await sleep(600)
     assert.equal(s.pushes().filter(pushFor(n.id)).length, 0)
+    assert.equal(s.pushes().filter(pushFor(open.id)).length, 1)
     await s.stop()
   })
 
@@ -1282,7 +1292,7 @@ describe('inbox and done commands (/handoff:inbox without the plugin running a s
 
     r = await run(['done', n.id, 'Renamed', 'it', '--suggestion', 'add a test'], env)
     assert.equal(r.code, 0, r.out)
-    assert.match(r.out, /Suggestion sent/)
+    assert.match(r.out, /suggestion sent/)
     const saved = JSON.parse(fs.readFileSync(path.join(dir, 'notes', `${n.id}.json`), 'utf8'))
     assert.equal(saved.status, 'done'); assert.equal(saved.summary, 'Renamed it'); assert.equal(saved.suggestion, 'add a test')
     assert.match((await run(['inbox'], env)).out, /No pending watch notes/)
@@ -1514,5 +1524,92 @@ describe('pair by picking the watch (handoff pair lists the watches on this netw
     assert.equal(fs.existsSync(path.join(dir, 'config.json')), false)
     m.stdin.write('\n')
     assert.equal(await new Promise(r => m.on('exit', r)), 3)
+  })
+})
+
+// A photo or recording sent with a note, and Save to Photos, in a child process so relay.mjs reads
+// a throwaway CLAUDE_WATCH_NOTES_DIR.
+describe('files from the watch', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-files-'))
+  after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const script = `
+    import crypto from 'node:crypto'
+    import { saveNote, seal } from ${JSON.stringify(new URL('../server/relay.mjs', import.meta.url).href)}
+    const key = crypto.randomBytes(32)
+    const ev = p => ({ event: 'message', id: 'e' + Math.random(), time: 1, message: seal(p, key) })
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]).toString('base64')
+    const photo = await saveNote(ev({ id: 'n1', t: 'what is this', f: jpeg, fk: 'jpg' }), key)
+    const sound = await saveNote(ev({ id: 'n2', t: '', f: 'AAAA', fk: 'm4a' }), key)
+    const save = await saveNote(ev({ photo: jpeg, pid: 'shot1', ts: new Date().toISOString() }), key)
+    const again = await saveNote(ev({ photo: jpeg, pid: 'shot1', ts: new Date().toISOString() }), key)
+    console.log(JSON.stringify({ photo: photo.note, sound: sound.note, save, again }))`
+  test('saves them where Claude can open them, and asks Photos once', () => {
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', script],
+      { encoding: 'utf8', env: { ...process.env, CLAUDE_WATCH_NOTES_DIR: dir, CLAUDE_WATCH_NOTES_NO_PHOTOS: '1' } })
+    assert.equal(r.status, 0, r.stderr)
+    const { photo, sound, save, again } = JSON.parse(r.stdout)
+    assert.equal(photo.file, path.join(dir, 'files', 'n1.jpg'))
+    assert.deepEqual([...fs.readFileSync(photo.file)], [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3])
+    assert.match(photo.text, /^what is this\n\n\[A photo the user sent from their watch: .*n1\.jpg/)
+    assert.equal(sound.file, path.join(dir, 'files', 'n2.m4a'))
+    assert.match(sound.text, /^\[A sound the user recorded on their watch: .*n2\.m4a/)
+    assert.equal(save, null) // not a note
+    assert.equal(again, null)
+    assert.ok(fs.existsSync(path.join(dir, 'photos', 'shot1')))
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'notes')).sort(), ['n1.json', 'n2.json'])
+  })
+
+  test('keeps a note it couldn\'t download, and saves it when the download works', () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-dl-'))
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import crypto from 'node:crypto'
+      import http from 'node:http'
+      import fs from 'node:fs'
+      import { saveNote, seal, retryDownloads } from ${JSON.stringify(new URL('../server/relay.mjs', import.meta.url).href)}
+      const key = crypto.randomBytes(32)
+      const body = seal({ id: 'big1', t: 'with a photo', f: 'AAAA', fk: 'jpg' }, key)
+      let up = false
+      const srv = http.createServer((q, res) => up ? res.end(body) : (res.statusCode = 503, res.end())).listen(0)
+      await new Promise(r => srv.once('listening', r))
+      const ev = { event: 'message', id: 'ev1', time: Math.floor(Date.now() / 1000), message: 'big',
+        attachment: { url: 'http://127.0.0.1:' + srv.address().port + '/a', size: body.length } }
+      const first = await saveNote(ev, key)
+      const kept = fs.readdirSync(process.env.CLAUDE_WATCH_NOTES_DIR + '/downloads')
+      up = true
+      await retryDownloads(key)
+      const left = fs.readdirSync(process.env.CLAUDE_WATCH_NOTES_DIR + '/downloads')
+      const again = await saveNote(ev, key) // seen: not downloaded again
+      srv.close()
+      console.log(JSON.stringify({ first, kept, left, again }))`],
+      { encoding: 'utf8', env: { ...process.env, CLAUDE_WATCH_NOTES_DIR: d } })
+    fs.rmSync(d, { recursive: true, force: true })
+    assert.equal(r.status, 0, r.stderr)
+    const { first, kept, left, again } = JSON.parse(r.stdout)
+    assert.equal(first, null)
+    assert.deepEqual(kept, ['ev1.json'])
+    assert.deepEqual(left, [])
+    assert.equal(again.created, false)
+    assert.equal(again.note.id, 'big1')
+  })
+
+  test('a note whose process died: a recent one is handed on, an old one closed as not run', () => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-orphan-'))
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import fs from 'node:fs'
+      import { NOTES, noteFile, reclaim } from ${JSON.stringify(new URL('../server/relay.mjs', import.meta.url).href)}
+      fs.mkdirSync(NOTES, { recursive: true })
+      const fresh = { id: 'a', text: 'x', at: new Date().toISOString(), status: 'sent' }
+      const old = { id: 'b', text: 'y', at: new Date(Date.now() - 3 * 3600_000).toISOString(), status: 'sent' }
+      for (const n of [fresh, old]) { fs.writeFileSync(noteFile(n.id), JSON.stringify(n)); fs.writeFileSync(noteFile(n.id).replace('.json', '.claim'), '999999 channel') }
+      fs.writeFileSync(noteFile('c'), '{}'); fs.writeFileSync(noteFile('c').replace('.json', '.claim'), process.pid + ' channel')
+      const taken = []
+      const take = (n, gen) => taken.push([n.id, n.rescued, gen])
+      const out = { fresh: reclaim(fresh, take), old: reclaim(old, take), live: reclaim({ id: 'c', status: 'sent' }, take), taken }
+      out.oldStatus = JSON.parse(fs.readFileSync(noteFile('b'))).status
+      console.log(JSON.stringify(out))`],
+      { encoding: 'utf8', env: { ...process.env, CLAUDE_WATCH_NOTES_DIR: d } })
+    fs.rmSync(d, { recursive: true, force: true })
+    assert.equal(r.status, 0, r.stderr)
+    assert.deepEqual(JSON.parse(r.stdout), { fresh: 'rescued', old: 'expired', live: null, taken: [['a', true, 1]], oldStatus: 'done' })
   })
 })

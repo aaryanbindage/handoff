@@ -107,4 +107,26 @@
     <string name="commit_it">Committen</string>
     <string name="run_the_tests">Tests ausführen</string>
     <string name="undo_that">Mach das rückgängig</string>
+    <string name="photo">Foto</string>
+    <string name="recording">Aufnahme</string>
+    <string name="record_sound">Ton aufnehmen</string>
+    <string name="tap_to_remove">Zum Entfernen antippen</string>
+    <string name="too_big_to_send">Das Foto ist zu groß zum Senden.</string>
+    <string name="file_not_sent">(Konnte nicht gesendet werden: %1$s. Das Relay hat es nicht angenommen.)</string>
+    <string name="delete_unsent_q">Diese Notiz löschen? Sie wurde nicht gesendet.</string>
+    <string name="save_to_photos">In Fotos sichern</string>
+    <string name="sent_to_photos">An Fotos gesendet</string>
+    <string name="too_big_for_photos">Zu groß für Fotos</string>
+    <string name="sending">Wird gesendet…</string>
+    <string name="photos_hint">Dein Mac fügt es zu Fotos hinzu.</string>
+    <string name="paused">Pausiert</string>
+    <string name="start_recording">Aufnahme starten</string>
+    <string name="stop_recording">Aufnahme stoppen</string>
+    <string name="record_hint">Nimmt einen Ton auf, den du Claude mit deiner nächsten Notiz schickst.</string>
+    <string name="microphone_off">Hand-Off kann das Mikrofon nicht nutzen. Erlaube es unter Einstellungen → Apps → Hand-Off → Berechtigungen.</string>
+    <string name="screenshots_setting_footer">Claude schickt einen Screenshot oder Clip von dem, was es geändert hat. Für Notizen ab jetzt.</string>
+    <string name="computer_use">Computersteuerung</string>
+    <string name="computer_use_footer">Claude darf den Bildschirm deines Macs sehen und Maus und Tastatur benutzen, wenn dein Mac es erlaubt (handoff lab screen-control on). Für Notizen ab jetzt.</string>
+    <string name="notifications">Mitteilungen</string>
+    <string name="notifications_footer">Vibrieren, wenn Claude eine Notiz erledigt oder etwas sendet. Aus: es erscheint still.</string>
 </resources>

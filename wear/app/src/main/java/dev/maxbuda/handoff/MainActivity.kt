@@ -21,6 +21,10 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -371,6 +375,7 @@ fun Navigation(jot: Boolean, jotHandled: () -> Unit) {
         composable("quick/edit") { EditQuickRepliesScreen() }
         composable("shot/{id}", listOf(navArgument("id") { type = NavType.StringType })) { e -> ShotScreen(nav, e.arguments?.getString("id") ?: "") }
         composable("full/{id}", listOf(navArgument("id") { type = NavType.StringType })) { e -> FullScreenShot(e.arguments?.getString("id") ?: "") }
+        composable("record") { RecordScreen { nav.popBackStack() } }
         composable("gallery?chat={chat}", listOf(navArgument("chat") { type = NavType.StringType; nullable = true; defaultValue = null })) { e ->
             GalleryScreen(nav, e.arguments?.getString("chat"))
         }
@@ -402,6 +407,20 @@ fun IdeasScreen(nav: NavHostController, jot: Boolean, jotHandled: () -> Unit) {
     var opened by remember { mutableStateOf<String?>(null) }
     val openedText = stringResource(R.string.opened_on_mac)
     val failedText = stringResource(R.string.couldnt_reach_mac)
+    val context = LocalContext.current
+    // A photo for Claude, from whatever app on the watch can pick one.
+    val canPickPhoto = remember {
+        Intent(Intent.ACTION_GET_CONTENT).setType("image/*").resolveActivity(context.packageManager) != null
+    }
+    var photoNote by remember { mutableStateOf<String?>(null) }
+    val tooBigText = stringResource(R.string.too_big_to_send)
+    val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) scope.launch {
+            val jpeg = Store.photoJPEG(uri)
+            photoNote = if (jpeg != null && Store.attach(jpeg, "jpg")) null else tooBigText
+        }
+    }
+    var deleting by remember { mutableStateOf<Note?>(null) }
 
     // Watch for chats, suggestions and prompts while the list is on screen.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -414,7 +433,7 @@ fun IdeasScreen(nav: NavHostController, jot: Boolean, jotHandled: () -> Unit) {
 
     ListScreen(
         stringResource(R.string.ideas),
-        edgeButton = if (Store.draft.isNotEmpty()) {
+        edgeButton = if (Store.draft.isNotEmpty() || Store.attachment != null) {
             {
                 EdgeButton(onClick = Store::send, buttonSize = EdgeButtonSize.Medium) {
                     Icon(Icons.AutoMirrored.Filled.Send, contentDescription = stringResource(R.string.send_to_claude))
@@ -490,9 +509,20 @@ fun IdeasScreen(nav: NavHostController, jot: Boolean, jotHandled: () -> Unit) {
                 Icon(Icons.Default.Close, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(14.dp))
             }
         }
+        Store.attachment?.let { a ->
+            // Tap to take it off the note.
+            item { Item(stringResource(a.nameRes), a.icon,
+                secondary = stringResource(R.string.tap_to_remove), onClick = Store::removeAttachment) }
+        }
         item {
             if (Store.draft.isEmpty()) Item(stringResource(R.string.jot_an_idea), Icons.Default.Mic, tonal = false, onClick = input)
             else Item(stringResource(R.string.add_a_line), Icons.Default.Add, onClick = addLine)
+        }
+        // A photo or a sound for Claude, sent with the note (or on its own), once the Mac takes them.
+        if (Store.macTakesFiles) {
+            if (canPickPhoto) item { Item(stringResource(R.string.photo), Icons.Default.AddPhotoAlternate) { photoNote = null; pickPhoto.launch("image/*") } }
+            item { Item(stringResource(R.string.record_sound), Icons.Default.GraphicEq) { nav.navigate("record") } }
+            photoNote?.let { item { Caption(it) } }
         }
 
         // The usual follow-ups, two taps away; only while nothing is being written.
@@ -503,16 +533,23 @@ fun IdeasScreen(nav: NavHostController, jot: Boolean, jotHandled: () -> Unit) {
         if (Store.notes.isNotEmpty()) {
             item { ListHeader { Text(stringResource(R.string.handed_off)) } }
             items(Store.notes, key = { "n" + it.id }) { note ->
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                // A note still waiting to send can be deleted: tap it.
+                Row(Modifier.fillMaxWidth().clickable(enabled = !note.sent) { deleting = note }.padding(horizontal = 12.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.Top) {
                     Column(Modifier.weight(1f)) {
-                        Text(note.text, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        val file = note.file
+                        val label = if (file != null && note.text.isEmpty()) stringResource(file.nameRes) else note.text
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (file != null) Icon(file.icon, null, Modifier.size(12.dp).padding(end = 2.dp))
+                            Text(label, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
                         Row {
                             note.to?.let { Text(stringResource(R.string.to_chat, it) + "  ", style = MaterialTheme.typography.bodySmall, color = accent, maxLines = 1) }
                             Text(android.text.format.DateUtils.getRelativeTimeSpanString(note.ts, System.currentTimeMillis(),
                                 android.text.format.DateUtils.MINUTE_IN_MILLIS, android.text.format.DateUtils.FORMAT_ABBREV_RELATIVE).toString(),
                                 style = MaterialTheme.typography.bodySmall, color = Color.Gray, maxLines = 1)
                         }
+                        note.answer?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Color.Gray, maxLines = 4, overflow = TextOverflow.Ellipsis) }
                     }
                     Icon(if (note.sent) Icons.Default.CheckCircle else Icons.Default.Schedule,
                         contentDescription = stringResource(if (note.sent) R.string.delivered else R.string.waiting_to_send),
@@ -527,6 +564,12 @@ fun IdeasScreen(nav: NavHostController, jot: Boolean, jotHandled: () -> Unit) {
         }
         item { Item(stringResource(R.string.settings), Icons.Default.Settings) { nav.navigate("settings") } }
     }
+    val d = deleting
+    AlertDialog(visible = d != null, onDismissRequest = { deleting = null },
+        title = { Text(stringResource(R.string.delete_unsent_q)) },
+        confirmButton = { AlertDialogDefaults.ConfirmButton(onClick = { d?.let { Store.deleteUnsent(it.id) }; deleting = null }) },
+        dismissButton = { AlertDialogDefaults.DismissButton(onClick = { deleting = null }) },
+    )
 }
 
 /** One half of the pairing code, in a box. */
@@ -693,16 +736,35 @@ fun GalleryScreen(nav: NavHostController, chat: String?) {
     }
 }
 
+/** Where Save to Photos is, with what its button says. */
+private enum class PhotoSend(val label: Int) {
+    Idle(R.string.save_to_photos), Sending(R.string.sending), Sent(R.string.sent_to_photos), Failed(R.string.couldnt_reach_mac)
+}
+
+private val Attachment.icon get() = if (isPhoto) Icons.Default.Image else Icons.Default.GraphicEq
+
 /** One screenshot: tap it to see it full screen. Save keeps it; Ship it asks its chat to commit, push and deploy. */
 @Composable
 fun ShotScreen(nav: NavHostController, id: String) {
     val shot = Store.shots.firstOrNull { it.id == id } ?: return
     var shipped by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    var toPhotos by remember { mutableStateOf(PhotoSend.Idle) }
+    val tooBig = remember(id) { Store.shotFile(id).length() > Store.sendLimit }
     ListScreen(shot.chat ?: stringResource(R.string.screenshot)) {
         item { PictureView(shot.id, Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { nav.navigate("full/${Uri.encode(id)}") }) }
         item {
             Item(stringResource(if (shot.saved) R.string.saved else R.string.save),
                 if (shot.saved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, tonal = false) { Store.toggleSave(id) }
+        }
+        // Your Mac's Photos imports it, and from there it's in your photo library everywhere it syncs.
+        if (Store.macTakesFiles) item {
+            Item(stringResource(if (tooBig) R.string.too_big_for_photos else toPhotos.label),
+                if (toPhotos == PhotoSend.Sent) Icons.Default.Check else Icons.Default.AddPhotoAlternate,
+                enabled = !tooBig && toPhotos != PhotoSend.Sending && toPhotos != PhotoSend.Sent) {
+                toPhotos = PhotoSend.Sending
+                scope.launch { toPhotos = if (Store.saveToPhotos(id)) PhotoSend.Sent else PhotoSend.Failed }
+            }
         }
         shot.chat?.let { chat ->
             item {
@@ -711,14 +773,93 @@ fun ShotScreen(nav: NavHostController, id: String) {
             }
         }
         item { Item(stringResource(R.string.delete), Icons.Default.Delete, danger = true) { Store.deleteShot(id); nav.popBackStack() } }
-        if (!shot.saved) item { Caption(stringResource(R.string.save_hint)) }
+        if (toPhotos == PhotoSend.Sent) item { Caption(stringResource(R.string.photos_hint)) }
+        else if (!shot.saved) item { Caption(stringResource(R.string.save_hint)) }
     }
 }
 
-/** A screenshot filling the screen. */
+/** A screenshot filling the screen. A clip plays with its sound: tap to stop it, and again to play it on. */
 @Composable
 fun FullScreenShot(id: String) {
-    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) { PictureView(id, Modifier.fillMaxSize(), sound = true) }
+    var paused by remember { mutableStateOf(false) }
+    var video by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxSize().background(Color.Black).clickable(enabled = video) { paused = !paused }, contentAlignment = Alignment.Center) {
+        PictureView(id, Modifier.fillMaxSize(), sound = true, paused = paused) { video = it }
+        if (paused) Icon(Icons.Default.PlayArrow, contentDescription = stringResource(R.string.paused),
+            modifier = Modifier.size(48.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.5f)).padding(8.dp))
+    }
+}
+
+/** Records a sound for Claude (up to 2 minutes), which goes with the next note. */
+@Composable
+fun RecordScreen(done: () -> Unit) {
+    val context = LocalContext.current
+    var recorder by remember { mutableStateOf<android.media.MediaRecorder?>(null) }
+    var started by remember { mutableStateOf<Long?>(null) }
+    var denied by remember { mutableStateOf(false) }
+    var starting by remember { mutableStateOf(false) } // a second tap mustn't start another recording
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    val file = remember { java.io.File(context.cacheDir, "recording.m4a") }
+    val limitMs = 120_000L // keeps it small enough for the relay
+
+    fun stop(keep: Boolean) {
+        val r = recorder ?: return
+        runCatching { r.stop() }
+        r.release()
+        recorder = null
+        started = null
+        if (keep) Store.attach(moving = file, kind = "m4a")
+        file.delete() // if it wasn't moved
+        if (keep) done()
+    }
+    fun start() {
+        if (recorder != null) return
+        val r = android.media.MediaRecorder(context).apply {
+            setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
+            setOutputFormat(android.media.MediaRecorder.OutputFormat.MPEG_4)
+            setAudioEncoder(android.media.MediaRecorder.AudioEncoder.AAC)
+            setAudioChannels(1)
+            setAudioSamplingRate(22_050)
+            setAudioEncodingBitRate(32_000)
+            setMaxDuration(limitMs.toInt())
+            setOutputFile(file.path)
+        }
+        if (runCatching { r.prepare(); r.start() }.isFailure) { r.release(); return }
+        r.setOnInfoListener { _, what, _ -> if (what == android.media.MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED) stop(true) }
+        recorder = r
+        started = System.currentTimeMillis()
+        Haptic.success(context)
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        starting = false
+        if (ok) start() else denied = true
+    }
+    LaunchedEffect(started) { while (started != null) { now = System.currentTimeMillis(); delay(1.seconds) } }
+    androidx.compose.runtime.DisposableEffect(Unit) { onDispose { stop(false) } }
+
+    ListScreen(stringResource(R.string.record_sound)) {
+        val s = started
+        when {
+            denied -> item { Caption(stringResource(R.string.microphone_off)) }
+            s != null -> {
+                item {
+                    val secs = ((now - s) / 1000).coerceIn(0, limitMs / 1000)
+                    Text("%d:%02d".format(secs / 60, secs % 60), style = MaterialTheme.typography.displaySmall,
+                        textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                }
+                item { Item(stringResource(R.string.stop_recording), Icons.Default.Stop, tonal = false) { stop(true) } }
+            }
+            else -> {
+                item {
+                    Item(stringResource(R.string.start_recording), Icons.Default.Mic, tonal = false, enabled = !starting) {
+                        starting = true
+                        permission.launch(android.Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+                item { Caption(stringResource(R.string.record_hint)) }
+            }
+        }
+    }
 }
 
 /** Each open chat: what it's working on, and its folder's git status. */
@@ -858,10 +999,25 @@ fun SettingsScreen(nav: NavHostController) {
                 label = { Text(stringResource(R.string.background)) })
         }
         item {
+            SwitchButton(checked = Store.notificationsOn, onCheckedChange = Store::updateNotificationsOn, modifier = Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.notifications)) })
+        }
+        item { Caption(stringResource(R.string.notifications_footer)) }
+        item {
             SwitchButton(checked = Store.suggestionsOn, onCheckedChange = Store::updateSuggestionsOn, modifier = Modifier.fillMaxWidth(),
                 label = { Text(stringResource(R.string.suggestions)) })
         }
         item { Caption(stringResource(R.string.suggestions_footer)) }
+        item {
+            SwitchButton(checked = Store.screenshotsOn, onCheckedChange = Store::updateScreenshotsOn, modifier = Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.screenshots)) })
+        }
+        item { Caption(stringResource(R.string.screenshots_setting_footer)) }
+        item {
+            SwitchButton(checked = Store.computerUseOn, onCheckedChange = Store::updateComputerUseOn, modifier = Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.computer_use)) })
+        }
+        item { Caption(stringResource(R.string.computer_use_footer)) }
         item { Item(stringResource(R.string.delete_all_history), danger = true, enabled = Store.notes.any { it.sent }) { confirmClear = true } }
         item { Item(stringResource(R.string.unpair), danger = true) { confirmUnpair = true } }
     }

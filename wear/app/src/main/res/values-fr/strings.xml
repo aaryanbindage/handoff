@@ -107,4 +107,26 @@
     <string name="commit_it">Fais un commit</string>
     <string name="run_the_tests">Lance les tests</string>
     <string name="undo_that">Annule ça</string>
+    <string name="photo">Photo</string>
+    <string name="recording">Enregistrement</string>
+    <string name="record_sound">Enregistrer un son</string>
+    <string name="tap_to_remove">Touchez pour retirer</string>
+    <string name="too_big_to_send">Cette photo est trop grande pour être envoyée.</string>
+    <string name="file_not_sent">(Envoi impossible : %1$s. Le relais ne l’a pas acceptée.)</string>
+    <string name="delete_unsent_q">Supprimer cette note ? Elle n’a pas été envoyée.</string>
+    <string name="save_to_photos">Enregistrer dans Photos</string>
+    <string name="sent_to_photos">Envoyée à Photos</string>
+    <string name="too_big_for_photos">Trop grande pour Photos</string>
+    <string name="sending">Envoi…</string>
+    <string name="photos_hint">Votre Mac l’ajoute à Photos.</string>
+    <string name="paused">En pause</string>
+    <string name="start_recording">Commencer l’enregistrement</string>
+    <string name="stop_recording">Arrêter l’enregistrement</string>
+    <string name="record_hint">Enregistre un son à envoyer à Claude avec votre prochaine note.</string>
+    <string name="microphone_off">Hand-Off ne peut pas utiliser le micro. Autorisez-le dans Paramètres → Applications → Hand-Off → Autorisations.</string>
+    <string name="screenshots_setting_footer">Claude envoie une capture ou un clip de ce qu\'il a changé. Pour les notes envoyées à partir de maintenant.</string>
+    <string name="computer_use">Contrôle de l\'ordinateur</string>
+    <string name="computer_use_footer">Claude peut voir l\'écran de votre Mac et utiliser sa souris et son clavier, si votre Mac le permet (handoff lab screen-control on). Pour les notes envoyées à partir de maintenant.</string>
+    <string name="notifications">Notifications</string>
+    <string name="notifications_footer">Vibrer quand Claude termine une note ou envoie quelque chose. Désactivé : cela s’affiche sans bruit.</string>
 </resources>

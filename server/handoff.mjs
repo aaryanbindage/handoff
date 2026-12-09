@@ -15,7 +15,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { CONFIG, DIR, NOTES, RELAY, alive, ownRelay, currentClaim, events, noteFile, open, readConfig, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from './relay.mjs'
+import { CONFIG, DIR, NOTES, RELAY, alive, ownRelay, currentClaim, events, noteFile, open, readConfig, RESCUED, housekeeping, mediaKind, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from './relay.mjs'
 
 const CURSOR = path.join(DIR, 'cursor')
 
@@ -122,10 +122,21 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--lobby') {
   const lobby = ip && /^[\d.:a-f]{3,45}$/i.test(ip) ? lobbyURL(ip) : null
   const mac = crypto.generateKeyPairSync('x25519')
   const macPub = Buffer.from(mac.publicKey.export({ format: 'jwk' }).x, 'base64url')
-  const watches = [] // {id, name, pub}, in the order they said hello
+  // {id, name, pub, seen}, in the order they said hello. A watch whose pairing screen is open says hello
+  // every 20 seconds, so one not heard from in 45 seconds is gone (closed, paired, or an older try).
+  let watches = []
+  const QUIET_MS = 45_000
+  const list = () => say(watches.length
+    ? '  ' + watches.map((w, i) => `${i + 1}. ${w.name}`).join('\n  ')
+    : '  (No watches waiting right now.)')
   let picked = null // {id, key, number}: waiting for that watch's approval
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
-  const say = text => { readline.clearLine(process.stdout, 0); readline.cursorTo(process.stdout, 0); console.log(text); rl.prompt(true) }
+  // While a picked watch is being approved, the prompt says so instead of asking for a code again.
+  const say = text => {
+    readline.clearLine(process.stdout, 0); readline.cursorTo(process.stdout, 0); console.log(text)
+    rl.setPrompt(picked ? '  Waiting for the watch… ' : '  Number or code: ')
+    rl.prompt(true)
+  }
   const send = obj => fetch(lobby, { method: 'POST', body: JSON.stringify(obj) }).then(r => r.ok, () => false)
   const done = code => { rl.close(); process.exit(code) }
 
@@ -157,17 +168,26 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--lobby') {
   setTimeout(() => { say('  Timed out. Run handoff pair again.'); done(1) }, Number(process.env.CLAUDE_WATCH_NOTES_PAIR_TIMEOUT_MS) || 600_000)
   if (lobby) {
     ;(async () => {
-      for (let since = '2m'; ;) { // hellos from the last 2 minutes: watches say it again every 20 seconds
+      setInterval(() => {
+        const left = watches.filter(w => Date.now() - w.seen < QUIET_MS || w.id === picked?.id)
+        if (left.length === watches.length) return
+        watches = left
+        say('  Watches now:'); list()
+      }, 5000).unref()
+      for (let since = '45s'; ;) { // recent hellos only: watches say it again every 20 seconds
         try {
           for await (const ev of events(`${lobby}/json?since=${since}`, new AbortController().signal)) {
             if (ev.event !== 'message') continue
             since = ev.id
             let m
             try { m = JSON.parse(ev.message) } catch { continue }
-            if (typeof m.hello === 'string' && /^[0-9a-f]{16}$/.test(m.hello) && !watches.some(w => w.id === m.hello)) {
+            const seen = (Number(ev.time) || Date.now() / 1000) * 1000
+            const known = typeof m.hello === 'string' && watches.find(w => w.id === m.hello)
+            if (known) known.seen = Math.max(known.seen, seen)
+            else if (typeof m.hello === 'string' && /^[0-9a-f]{16}$/.test(m.hello) && Date.now() - seen < QUIET_MS) {
               const pub = Buffer.from(String(m.pub), 'base64')
               if (pub.length !== 32) continue
-              watches.push({ id: m.hello, name: String(m.name || 'Watch').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 40), pub })
+              watches.push({ id: m.hello, name: String(m.name || 'Watch').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 40), pub, seen })
               say(`  ${watches.length}. ${watches.at(-1).name}`)
             } else if (picked && m.no === picked.id) {
               picked = null
@@ -273,7 +293,7 @@ const forMe = n => !n.to || n.to === NAME
 const INSTRUCTIONS = `Ideas the user jotted on their Apple Watch arrive from this server as <channel note_id="..." at="..."> events.
 The user is away from the computer and will not see or answer questions: treat each note as a task to complete autonomously in the current project, making reasonable assumptions (write them down in your final summary). Notes are terse, dictated, and may contain transcription errors.
 If an action is blocked or denied by the permission system, do not retry it or look for a way around it: skip that step, finish what you can, and list what was blocked in your summary for the user to do when they get home.
-Claude's response is never sent to the watch. Every note must end with a call to watch_note_done with its note_id and a short summary, including quick questions (put the answer in the summary) and notes you decide not to act on. Answering in the terminal alone is not enough: the user isn't there, and watch_note_done is how the result is saved for them and how the suggestion reaches the watch.
+Claude's full response is never sent to the watch, only the summary. Every note must end with a call to watch_note_done with its note_id and a short summary, including quick questions (put the answer in the summary) and notes you decide not to act on. Answering in the terminal alone is not enough: the user isn't there, and watch_note_done is how the result is saved for them and how the summary and suggestion reach the watch. The summary is shown under the note on the watch's small screen, so keep it to one or two plain sentences (under 200 characters), with no Markdown.
 You may also pass a suggestion: the one prompt the user would most likely send next, written as the user would type it (under 80 characters, e.g. "add tests for the new parser"). It appears on the watch with an Accept suggestion button that sends it back to you as a new note. Leave it out when there's no obvious next step.
 When the note changed something the user can look at (a web page, an app's screen), you may also pass image: the absolute path of a screenshot of it, which the user sees on their watch. Make it yourself, for example with headless Chrome (--headless --screenshot=FILE --window-size=1280,800 URL), then shrink it with \`sips -Z 480 -s format jpeg -s formatOptions 70 FILE --out SMALL.jpg\`. It must be a PNG or JPEG under 300 KB. To show something moving (a game, an animation), pass a short MP4 clip instead, under 4 MB: record a video of it (for example with Playwright's recordVideo or \`screencapture -v -V 5 FILE.mov\`), then make the clip with \`ffmpeg -y -t 6 -i VIDEO -vf "fps=30,scale=480:-2" -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart CLIP.mp4\`. If watch_note_done says the watch can't play videos, send a GIF instead, as it says. Keep the quality: if it's over 4 MB, make the clip shorter (a smaller -t) rather than lowering the size or frame rate. Leave it out when there's nothing to see.
 If you hit a real choice only the user can make (which of two designs, whether to delete something), you may ask with watch_ask: a short question and 2 to 4 short answers, which they tap on their watch. It waits for the answer (5 minutes by default); if none comes, decide yourself and say so in your summary. Ask at most once or twice per note, and never about something you can reasonably decide.
@@ -291,12 +311,12 @@ const TOOLS = [
   },
   {
     name: 'watch_note_done',
-    description: 'Mark a watch note as done, with a short summary of what was done (stays on this machine; for emailed notes it is also emailed back).',
+    description: 'Mark a watch note as done, with a short summary of what was done (shown under the note on the watch; for emailed notes it is emailed back).',
     inputSchema: {
       type: 'object',
       properties: {
         note_id: { type: 'string' },
-        summary: { type: 'string' },
+        summary: { type: 'string', description: 'One or two plain sentences (under 200 characters): shown under the note on the watch.' },
         suggestion: { type: 'string', description: 'Optional: the next prompt the user would most likely send, as they would type it (under 80 characters). Shown on the watch with an Accept suggestion button.' },
         image: { type: 'string', description: 'Optional: absolute path of a screenshot of what you changed (PNG or JPEG under 300 KB, about 480 px wide), or an MP4 clip (or GIF) of something moving (made from a video with ffmpeg). Shown on the watch.' },
       },
@@ -325,7 +345,7 @@ const allNotes = () => fs.readdirSync(NOTES).filter(f => f.endsWith('.json'))
 function push(note) {
   out({
     method: 'notifications/claude/channel',
-    params: { content: note.text, meta: { note_id: note.id, at: note.at, ...(note.source && { source: note.source }), ...(note.shots === false && { screenshots: 'off' }) } },
+    params: { content: (note.rescued ? RESCUED : '') + note.text, meta: { note_id: note.id, at: note.at, ...(note.source && { source: note.source }), ...(note.shots === false && { screenshots: 'off' }) } },
   })
 }
 
@@ -339,7 +359,9 @@ async function postBack(suffix, obj, timeout = 20_000) {
     return (await fetch(`${cfg.topicURL}-${suffix}`, { method: 'POST', body, signal: AbortSignal.timeout(timeout) })).ok
   } catch { return false }
 }
-const sendSuggestion = (text, noteId) => postBack('s', { s: text, note: noteId, chat: NAME, ts: new Date().toISOString() })
+// The summary (shown under the note on Hand-Off 1.5 and later) and the suggestion go together on "<topic>-s".
+const sendDone = (summary, suggestion, noteId) =>
+  postBack('s', { a: summary, ...(suggestion && { s: suggestion }), note: noteId, chat: NAME, ts: new Date().toISOString() })
 // Screenshots go on "<topic>-i". At this size the relay keeps each as an attachment (about 3 hours).
 const sendImage = (img, noteId) => postBack('i', { i: img.toString('base64'), note: noteId, chat: NAME, ts: new Date().toISOString() }, 60_000)
 
@@ -354,11 +376,8 @@ function readImage(p, note) {
   try { st = fs.statSync(f) } catch { throw new Error(`Can't read the image ${f}. Nothing was marked done; try again with a screenshot that exists, or without image.`) }
   if (!st.isFile()) throw new Error(`${f} isn't a file. Nothing was marked done.`)
   const b = fs.readFileSync(f)
-  const png = b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
-  const jpeg = b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff
-  const gif = ['GIF87a', 'GIF89a'].includes(b.subarray(0, 6).toString('latin1'))
-  const video = b.subarray(4, 8).toString('latin1') === 'ftyp' // MP4 or QuickTime
-  if (!png && !jpeg && !gif && !video) throw new Error(`${f} isn't a PNG, JPEG, GIF or MP4. Nothing was marked done.`)
+  const kind = mediaKind(b), gif = kind === 'gif', video = kind === 'mp4'
+  if (!kind) throw new Error(`${f} isn't a PNG, JPEG, GIF or MP4. Nothing was marked done.`)
   // Hand-Off before 1.4 (and Wear OS) can't play videos; the watch says so in each note it sends.
   if (video && !note.mp4) throw new Error(`This note came from a watch app that can't play videos. Nothing was marked done. Send a GIF instead: ${GIF_HOW}`)
   const clip = gif || video
@@ -376,7 +395,7 @@ function readImage(p, note) {
 const HEARTBEAT_MS = Number(process.env.CLAUDE_WATCH_NOTES_HEARTBEAT_MS) || 15 * 60_000
 // The heartbeat also says which note this chat is working on, for the watch's Projects screen.
 const working = () => allNotes().find(n => n.status === 'sent' && currentClaim(n.id)?.pid === process.pid)?.text.slice(0, 120)
-const heartbeat = () => postBack('c', { chat: NAME, working: working(), ts: new Date().toISOString() })
+const heartbeat = () => postBack('c', { chat: NAME, working: working(), files: true, ts: new Date().toISOString() }) // files: takes photos and recordings
 let beat // several changes at once (a burst of notes) send one heartbeat
 const beatSoon = () => { clearTimeout(beat); beat = setTimeout(heartbeat, 300) }
 if (CHANNEL) setInterval(heartbeat, HEARTBEAT_MS)
@@ -570,8 +589,9 @@ async function callTool(name, args = {}) {
     if (CHANNEL && ready) beatSoon() // not working on it anymore
     if (n.source === 'email') return `Marked ${n.id} done. \`handoff mail\` will email the summary back.`
     const said = [`Marked ${n.id} done.`]
-    if (suggestion) said.push(await sendSuggestion(suggestion, n.id)
-      ? 'Suggestion sent to the watch.' : "The suggestion couldn't be sent to the watch (relay unreachable).")
+    const summary = String(args.summary ?? '').trim().slice(0, 500)
+    if (summary || suggestion) said.push(await sendDone(summary, suggestion, n.id)
+      ? `${summary ? (suggestion ? 'Summary and suggestion' : 'Summary') : 'Suggestion'} sent to the watch.` : "The summary couldn't be sent to the watch (relay unreachable).")
     if (args.image && n.shots === false) said.push('Screenshots are off on the watch, so the image wasn\'t sent.')
     if (image) said.push(await sendImage(image, n.id)
       ? 'Screenshot sent to the watch.' : "The screenshot couldn't be sent to the watch (relay unreachable).")
@@ -587,7 +607,7 @@ function handle(msg) {
     return out({ id, result: {
       protocolVersion: params?.protocolVersion || '2025-06-18',
       capabilities: { tools: {}, experimental: { 'claude/channel': {}, ...(CHANNEL && { 'claude/channel/permission': {} }) } },
-      serverInfo: { name: 'handoff', version: '3.3.0' },
+      serverInfo: { name: 'handoff', version: '3.4.0' },
       instructions: INSTRUCTIONS,
     } })
   }
@@ -637,11 +657,13 @@ function sweep() {
   if (!CHANNEL || !ready) return
   runDueSchedules()
   sendRecapIfDue(r => postBack('s', { ...r, ts: new Date().toISOString() }))
+  housekeeping()
   for (const n of allNotes()) {
     if (n.status === 'done') continue
     const c = currentClaim(n.id)
     if (!c) claimAndPush(n)
-    else if (!c.channel && (!alive(c.pid) || c.age > LEGACY_GRACE_MS)) {
+    else if (!alive(c.pid)) log(reclaim(n, claimAndPush, forMe), n.id, 'from session', c.pid) // its process died before finishing it
+    else if (!c.channel && c.age > LEGACY_GRACE_MS) {
       log('rescuing', n.id, 'from session', c.pid)
       claimAndPush(n, c.gen + 1)
     }

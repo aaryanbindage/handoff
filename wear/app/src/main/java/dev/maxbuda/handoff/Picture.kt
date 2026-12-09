@@ -39,21 +39,28 @@ object Picture {
     }
 }
 
-/** Shows a screenshot, playing it if it's a clip: a GIF, or an MP4 (looping, no controls; its sound only if `sound`, as full screen). */
+/**
+ * Shows a screenshot, playing it if it's a clip: a GIF, or an MP4 (looping, no controls; its sound only if `sound`,
+ * as full screen, where a tap stops it: `paused`).
+ */
 @Composable
-fun PictureView(id: String, modifier: Modifier = Modifier, sound: Boolean = false) {
+fun PictureView(id: String, modifier: Modifier = Modifier, sound: Boolean = false, paused: Boolean = false, isVideo: (Boolean) -> Unit = {}) {
     val file = Store.shotFile(id)
     var video by remember(id) { mutableStateOf<Boolean?>(null) }
-    LaunchedEffect(id) { video = withContext(Dispatchers.IO) { runCatching { file.inputStream().use { Picture.isVideo(it.readNBytes(12)) } }.getOrDefault(false) } }
+    LaunchedEffect(id) {
+        video = withContext(Dispatchers.IO) { runCatching { file.inputStream().use { Picture.isVideo(it.readNBytes(12)) } }.getOrDefault(false) }
+        video?.let(isVideo)
+    }
     when (video) {
         null -> return
         true -> AndroidView(
             factory = { ctx ->
                 VideoView(ctx).apply {
-                    setOnPreparedListener { mp -> mp.isLooping = true; if (!sound) mp.setVolume(0f, 0f); start() }
+                    setOnPreparedListener { mp -> mp.isLooping = true; if (!sound) mp.setVolume(0f, 0f); if (!paused) start() }
                     setVideoPath(file.path)
                 }
             },
+            update = { v -> if (paused && v.isPlaying) v.pause() else if (!paused && !v.isPlaying) v.start() },
             onRelease = { it.stopPlayback() },
             modifier = modifier,
         )

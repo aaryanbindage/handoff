@@ -106,4 +106,26 @@
     <string name="commit_it">コミットして</string>
     <string name="run_the_tests">テストを実行して</string>
     <string name="undo_that">元に戻して</string>
+    <string name="photo">写真</string>
+    <string name="recording">録音</string>
+    <string name="record_sound">音を録音</string>
+    <string name="tap_to_remove">タップで削除</string>
+    <string name="too_big_to_send">この写真は大きすぎて送信できません。</string>
+    <string name="file_not_sent">（送信できませんでした：%1$s。リレーが受け付けませんでした。）</string>
+    <string name="delete_unsent_q">このメモを削除しますか？まだ送信されていません。</string>
+    <string name="save_to_photos">写真に保存</string>
+    <string name="sent_to_photos">写真に送信しました</string>
+    <string name="too_big_for_photos">写真には大きすぎます</string>
+    <string name="sending">送信中…</string>
+    <string name="photos_hint">Mac が写真に追加します。</string>
+    <string name="paused">一時停止中</string>
+    <string name="start_recording">録音を開始</string>
+    <string name="stop_recording">録音を停止</string>
+    <string name="record_hint">次のメモと一緒に Claude に送る音を録音します。</string>
+    <string name="microphone_off">Hand-Off はマイクを使用できません。設定 → アプリ → Hand-Off → 権限 で許可してください。</string>
+    <string name="screenshots_setting_footer">Claude が変更した内容のスクリーンショットやクリップを送ります。今後送るメモから。</string>
+    <string name="computer_use">コンピュータの操作</string>
+    <string name="computer_use_footer">Mac が許可していれば、Claude は Mac の画面を見てマウスとキーボードを使えます(handoff lab screen-control on)。今後送るメモから。</string>
+    <string name="notifications">通知</string>
+    <string name="notifications_footer">Claude がメモを終えたり何かを送ったりしたときに振動します。オフ: 静かに表示されます。</string>
 </resources>

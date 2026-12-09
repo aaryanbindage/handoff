@@ -107,4 +107,26 @@
     <string name="commit_it">Fai il commit</string>
     <string name="run_the_tests">Esegui i test</string>
     <string name="undo_that">Annulla</string>
+    <string name="photo">Foto</string>
+    <string name="recording">Registrazione</string>
+    <string name="record_sound">Registra un suono</string>
+    <string name="tap_to_remove">Tocca per togliere</string>
+    <string name="too_big_to_send">La foto è troppo grande da inviare.</string>
+    <string name="file_not_sent">(Impossibile inviare: %1$s. Il relay non l’ha accettata.)</string>
+    <string name="delete_unsent_q">Eliminare questa nota? Non è stata inviata.</string>
+    <string name="save_to_photos">Salva in Foto</string>
+    <string name="sent_to_photos">Inviata a Foto</string>
+    <string name="too_big_for_photos">Troppo grande per Foto</string>
+    <string name="sending">Invio…</string>
+    <string name="photos_hint">Il Mac la aggiunge a Foto.</string>
+    <string name="paused">In pausa</string>
+    <string name="start_recording">Inizia a registrare</string>
+    <string name="stop_recording">Ferma la registrazione</string>
+    <string name="record_hint">Registra un suono da inviare a Claude con la prossima nota.</string>
+    <string name="microphone_off">Hand-Off non può usare il microfono. Consentilo in Impostazioni → App → Hand-Off → Autorizzazioni.</string>
+    <string name="screenshots_setting_footer">Claude invia uno screenshot o un clip di ciò che ha cambiato. Per le note inviate da ora in poi.</string>
+    <string name="computer_use">Uso del computer</string>
+    <string name="computer_use_footer">Claude può vedere lo schermo del Mac e usarne mouse e tastiera, se il Mac lo consente (handoff lab screen-control on). Per le note inviate da ora in poi.</string>
+    <string name="notifications">Notifiche</string>
+    <string name="notifications_footer">Vibra quando Claude finisce una nota o invia qualcosa. Disattivato: appare in silenzio.</string>
 </resources>

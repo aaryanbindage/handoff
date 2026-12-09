@@ -1,5 +1,6 @@
 // Shared by the MCP server and the `handoff` command: relay address, local config,
 // the sealing format, and ntfy's streaming JSON subscription.
+import { execFile } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -99,17 +100,92 @@ export function currentClaim(id) {
 
 export const alive = pid => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
 
+// A note taken by a Handoff process that died before finishing it (its window closed, it crashed,
+// the disk filled up) would otherwise wait forever, shown on the watch as still being worked on.
+// A recent one goes to whoever can run it now; an older one is closed as not run, so a note like
+// "play it now" doesn't go off hours later.
+export const RESCUE_MS = 2 * 3_600_000
+const orphanClaim = n => {
+  const c = n.status === 'done' ? null : currentClaim(n.id)
+  return c && !alive(c.pid) ? c : null
+}
+// For a note whose claim's process died: hands a recent one to take(note, gen) flagged as rescued,
+// or closes an old one (if mine(n)). Returns 'rescued', 'expired', or null (not orphaned).
+export function reclaim(n, take, mine = () => true) {
+  const c = orphanClaim(n)
+  if (!c) return null
+  if (Date.now() - Date.parse(n.at) < RESCUE_MS) { take({ ...n, rescued: true }, c.gen + 1); return 'rescued' }
+  if (mine(n)) expireNote(n)
+  return 'expired'
+}
+// Said before a rescued note: the chat that had it may have done some or all of it.
+export const RESCUED = 'A chat took this note earlier and closed before finishing it. Check whether it was already done ' +
+  '(or partly done) before doing it again.\n\n'
+function expireNote(n) {
+  writeAtomic(noteFile(n.id), JSON.stringify({ ...n, status: 'done', doneAt: new Date().toISOString(),
+    summary: `Not run: the chat that took it closed before finishing it, and it is more than ${RESCUE_MS / 3_600_000} hours old now.` }, null, 2))
+}
+
+// Note bodies of 4 KB or more come as ntfy attachments (kept ~3h on ntfy.sh); one with a photo or
+// recording is a few hundred KB. One that can't be downloaded now is kept in DOWNLOADS and tried
+// again (retryDownloads) instead of being lost.
+export const MAX_BODY = 24 * 1024 * 1024
+const DOWNLOADS = path.join(DIR, 'downloads')
+const DOWNLOAD_KEEP_MS = 3 * 3_600_000
+// Attachment events already handled (ntfy event id -> note id, or '-' for no note): every new
+// Handoff process catches up on 12 hours, and shouldn't download and save each one again.
+const SEEN = path.join(DIR, 'seen')
+const evName = ev => String(ev.id ?? '').replace(/[^\w-]/g, '').slice(0, 64)
+function markSeen(ev, id) {
+  if (!ev.attachment || !evName(ev)) return
+  try { fs.mkdirSync(SEEN, { recursive: true, mode: 0o700 }); fs.writeFileSync(path.join(SEEN, evName(ev)), id) } catch {}
+}
+// What a picture or clip is, from its first bytes: 'png', 'jpg', 'gif', 'mp4' (or QuickTime), or null.
+export function mediaKind(b) {
+  if (b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'png'
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'jpg'
+  if (['GIF87a', 'GIF89a'].includes(b.subarray(0, 6).toString('latin1'))) return 'gif'
+  if (b.subarray(4, 8).toString('latin1') === 'ftyp') return 'mp4'
+  return null
+}
+async function download(url) {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(90_000) })
+    return res.ok ? await res.text() : null
+  } catch { return null }
+}
+
 // Decrypts a note event from the watch and saves it (once). Returns {note, created}, or null if
-// it isn't a note from our watch.
+// it isn't a note (not from our watch, or a Save to Photos request), or couldn't be downloaded yet.
 export async function saveNote(ev, key) {
   if (ev.event !== 'message') return null
   let body = ev.message
-  // ntfy turns bodies of 4 KB or more into attachments (kept ~3h on ntfy.sh).
-  if (ev.attachment?.url && ev.attachment.size <= 64 * 1024) {
-    try { body = await (await fetch(ev.attachment.url, { signal: AbortSignal.timeout(30_000) })).text() } catch { return null }
+  if (ev.attachment?.url) {
+    try {
+      const id = fs.readFileSync(path.join(SEEN, evName(ev)), 'utf8')
+      return id === '-' ? null : { note: JSON.parse(fs.readFileSync(noteFile(id), 'utf8')), created: false }
+    } catch {}
+    if (!(ev.attachment.size <= MAX_BODY)) return null // not one of ours
+    // One Handoff process downloads it (up to 24 MB); the others find the note in the usual sweep.
+    const fetching = path.join(SEEN, `${evName(ev)}.fetching`)
+    try {
+      fs.mkdirSync(SEEN, { recursive: true, mode: 0o700 })
+      try { if (Date.now() - fs.statSync(fetching).mtimeMs > 120_000) fs.rmSync(fetching) } catch {}
+      fs.writeFileSync(fetching, '', { flag: 'wx' })
+    } catch { return null }
+    body = await download(ev.attachment.url)
+    fs.rmSync(fetching, { force: true })
+    if (body == null) {
+      if (evName(ev)) try {
+        fs.mkdirSync(DOWNLOADS, { recursive: true, mode: 0o700 })
+        fs.writeFileSync(path.join(DOWNLOADS, `${evName(ev)}.json`), JSON.stringify(ev), { flag: 'wx' })
+      } catch {} // kept already
+      return null
+    }
   }
   let p
   try { p = open(body, key) } catch { return null } // not from our watch: drop silently
+  if (typeof p.photo === 'string') { savePhoto(p); markSeen(ev, '-'); return null } // Save to Photos on the watch, not a note
   const id = String(p.id || ev.id).replace(/[^\w-]/g, '').slice(0, 64)
   if (!id) return null
   const at = typeof p.ts === 'string' && !isNaN(Date.parse(p.ts)) ? p.ts : new Date(ev.time * 1000).toISOString()
@@ -119,10 +195,126 @@ export async function saveNote(ev, key) {
   if (p.anySize) note.anySize = true // and downloads clips of any size (1.5 and later)
   if (p.shots !== undefined) note.shots = p.shots === '1' // Settings → Screenshots (1.5 and later; off by default)
   if (p.screen !== undefined) note.screen = p.screen === '1' // Settings → Computer use (1.5 and later; off by default). Older apps don't send it
+  // A photo or a sound recorded on the watch (Hand-Off 1.6 and later), kept as a file Claude can open.
+  if (typeof p.f === 'string' && p.f) {
+    const sound = p.fk === 'm4a'
+    const file = path.join(FILES, `${id}.${sound ? 'm4a' : 'jpg'}`)
+    try { fs.mkdirSync(FILES, { recursive: true, mode: 0o700 }); fs.writeFileSync(file, Buffer.from(p.f, 'base64'), { flag: 'wx', mode: 0o600 }) } catch {}
+    if (fs.existsSync(file)) {
+      note.file = file
+      note.text += (note.text ? '\n\n' : '') + (sound ? soundText(file, await transcribe(file))
+        : `[A photo the user sent from their watch: ${file}. Look at it with the Read tool.]`)
+    }
+  }
   fs.mkdirSync(NOTES, { recursive: true, mode: 0o700 })
+  let got
   // Created once: a retried or concurrently received copy of the same note fails here.
-  try { fs.writeFileSync(noteFile(id), JSON.stringify(note, null, 2), { flag: 'wx' }); return { note, created: true } } catch {}
-  try { return { note: JSON.parse(fs.readFileSync(noteFile(id), 'utf8')), created: false } } catch { return { note, created: false } }
+  try { fs.writeFileSync(noteFile(id), JSON.stringify(note, null, 2), { flag: 'wx' }); got = { note, created: true } } catch {}
+  if (!got) try { got = { note: JSON.parse(fs.readFileSync(noteFile(id), 'utf8')), created: false } } catch { got = { note, created: false } }
+  markSeen(ev, id)
+  return got
+}
+
+// A recording from the watch is often speech (a note said out loud), and sometimes a sound the user
+// wants to know about ("what is this sound?"). It's transcribed here, once, if whisper-cpp and a
+// model (~/.claude-watch-notes/whisper/*.bin) are on this Mac; Claude still gets the file.
+const WHISPER = path.join(DIR, 'whisper')
+function soundText(file, words) {
+  const about = `[A sound the user recorded on their watch: ${file} (AAC audio). You can't hear it directly.`
+  if (words) return `${about} Transcribed on this Mac, it says: "${words}". If it isn't a request but a sound they want ` +
+    'identified (like "what is this sound?"), the transcript may be noise: look at the audio itself (ffmpeg, a spectrogram).]'
+  if (words === '') return `${about} It has no speech in it: it's probably a sound they want identified, or that goes with ` +
+    'their note. Look at the audio itself (ffmpeg: loudness, pitch, a spectrogram).]'
+  return `${about} To know what it says, turn it into a 16 kHz WAV with ffmpeg and run whisper-cpp (whisper-cli); if it's ` +
+    'not speech, look at the audio itself (ffmpeg, a spectrogram).]'
+}
+const run = (cmd, args, ms) => new Promise(resolve =>
+  execFile(cmd, args, { timeout: ms, maxBuffer: 1 << 20 }, (err, out) => resolve(err ? null : out)))
+const tool = name => ['/opt/homebrew/bin', '/usr/local/bin'].map(d => path.join(d, name)).find(f => fs.existsSync(f)) ?? name
+// The words in a recording, '' if none, or null if it couldn't be transcribed here.
+export async function transcribe(file) {
+  let model
+  try { model = fs.readdirSync(WHISPER).filter(f => f.endsWith('.bin')).sort((a, b) => fs.statSync(path.join(WHISPER, b)).size - fs.statSync(path.join(WHISPER, a)).size)[0] } catch {}
+  if (!model || process.env.CLAUDE_WATCH_NOTES_NO_WHISPER) return null
+  const wav = path.join(os.tmpdir(), `handoff-${path.basename(file)}.wav`)
+  try {
+    if (await run(tool('ffmpeg'), ['-y', '-loglevel', 'error', '-i', file, '-ar', '16000', '-ac', '1', wav], 60_000) == null) return null
+    const out = await run(tool('whisper-cli'), ['-m', path.join(WHISPER, model), '-l', 'auto', '-nt', '-np', '-f', wav], 180_000)
+    // whisper marks silence and noise in brackets, like [BLANK_AUDIO] or (wind blowing).
+    return out == null ? null : out.replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim()
+  } finally { fs.rmSync(wav, { force: true }) }
+}
+
+// Tries the downloads that failed again, until the relay has dropped them. The notes they make
+// are picked up by the usual sweep for new notes.
+let retrying = null
+export const retryDownloads = key => (retrying ??= retryAll(key).finally(() => { retrying = null }))
+async function retryAll(key) {
+  let files = []
+  try { files = fs.readdirSync(DOWNLOADS).filter(f => f.endsWith('.json')) } catch { return }
+  for (const f of files) {
+    const file = path.join(DOWNLOADS, f)
+    let ev
+    try { ev = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { fs.rmSync(file, { force: true }); continue }
+    if (Date.now() - ev.time * 1000 > DOWNLOAD_KEEP_MS) { fs.rmSync(file, { force: true }); continue } // gone from the relay
+    await saveNote(ev, key)
+    if (fs.existsSync(path.join(SEEN, evName(ev)))) fs.rmSync(file, { force: true })
+  }
+}
+
+// The chores both kinds of sweep (a chat's and handoff host's) do every time.
+export function housekeeping() {
+  const cfg = readConfig()
+  if (cfg) retryDownloads(Buffer.from(cfg.key, 'base64'))
+  pruneFiles()
+}
+
+export const FILES = path.join(DIR, 'files')
+const PHOTOS = path.join(DIR, 'photos')
+
+// Clears out what only matters for a while: photos and recordings from the watch after 30 days
+// (Claude opens them right away), and the markers above after 2 days (the relay keeps 12 hours).
+let pruned = 0
+export function pruneFiles(now = Date.now()) {
+  if (now - pruned < 3_600_000) return
+  pruned = now
+  for (const [dir, keep] of [[FILES, 30 * 86_400_000], [PHOTOS, 2 * 86_400_000], [SEEN, 2 * 86_400_000]]) {
+    let names = []
+    try { names = fs.readdirSync(dir) } catch { continue }
+    for (const name of names) {
+      const f = path.join(dir, name)
+      try { if (now - fs.statSync(f).mtimeMs > keep) fs.rmSync(f, { force: true }) } catch {}
+    }
+  }
+}
+
+// Save to Photos on the watch: watchOS can't add to the photo library, so the watch sends the
+// picture here and Photos on this Mac imports it (iCloud Photos then brings it to the iPhone).
+// Every Handoff process sees the request; a marker made with O_EXCL imports it once, and a request
+// replayed later (a new process catching up) is too old to import. Returns the marker if it imports.
+const PHOTO_MAX_AGE_MS = 30 * 60_000
+export function savePhoto(p) {
+  const name = String(p.pid ?? '').replace(/[^\w-]/g, '').slice(0, 64)
+  if (!name || !p.photo || !(Date.now() - Date.parse(p.ts) < PHOTO_MAX_AGE_MS)) return null
+  const marker = path.join(PHOTOS, name)
+  try {
+    fs.mkdirSync(PHOTOS, { recursive: true, mode: 0o700 })
+    fs.writeFileSync(marker, '', { flag: 'wx' })
+  } catch { return null } // imported already
+  if (process.env.CLAUDE_WATCH_NOTES_NO_PHOTOS) return marker // tests
+  const bytes = Buffer.from(p.photo, 'base64')
+  const ext = mediaKind(bytes) ?? 'jpg'
+  // Photos copies it into its library, so the file only has to last until the import is done.
+  const file = path.join(os.tmpdir(), `handoff-${name}.${ext}`)
+  try { fs.writeFileSync(file, bytes, { mode: 0o600 }) } catch { return null }
+  execFile('osascript', ['-e', 'on run argv', '-e', 'set f to POSIX file (item 1 of argv) as alias',
+    '-e', 'tell application "Photos" to import {f} skip check duplicates true', '-e', 'end run', file], { timeout: 120_000 }, err => {
+    fs.rmSync(file, { force: true })
+    // Not tried again: asking Photos over and over (and maybe a permission prompt each time) helps no one.
+    if (err) console.error(`handoff: couldn't add a picture to Photos (is Photos set up, and allowed in System Settings > ` +
+      `Privacy & Security > Automation?): ${err.message.trim()}`)
+  })
+  return marker
 }
 
 // ---------- daily recap ----------

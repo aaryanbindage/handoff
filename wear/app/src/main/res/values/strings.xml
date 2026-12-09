@@ -109,4 +109,26 @@
     <string name="commit_it">Commit it</string>
     <string name="run_the_tests">Run the tests</string>
     <string name="undo_that">Undo that</string>
+    <string name="photo">Photo</string>
+    <string name="recording">Recording</string>
+    <string name="record_sound">Record sound</string>
+    <string name="tap_to_remove">Tap to remove</string>
+    <string name="too_big_to_send">That photo is too big to send.</string>
+    <string name="file_not_sent">(The %1$s couldn\'t be sent: the relay didn\'t take it.)</string>
+    <string name="delete_unsent_q">Delete this note? It hasn\'t been sent.</string>
+    <string name="save_to_photos">Save to Photos</string>
+    <string name="sent_to_photos">Sent to Photos</string>
+    <string name="too_big_for_photos">Too big for Photos</string>
+    <string name="sending">Sending…</string>
+    <string name="photos_hint">Your Mac adds it to Photos.</string>
+    <string name="paused">Paused</string>
+    <string name="start_recording">Start recording</string>
+    <string name="stop_recording">Stop recording</string>
+    <string name="record_hint">Records a sound to send to Claude with your next note.</string>
+    <string name="microphone_off">Hand-Off can\'t use the microphone. Allow it in Settings → Apps → Hand-Off → Permissions.</string>
+    <string name="screenshots_setting_footer">Claude sends a screenshot or clip of what it changed. For notes sent from now on.</string>
+    <string name="computer_use">Computer use</string>
+    <string name="computer_use_footer">Claude may see your Mac\'s screen and use its mouse and keyboard, if your Mac allows it (handoff lab screen-control on). For notes sent from now on.</string>
+    <string name="notifications">Notifications</string>
+    <string name="notifications_footer">Buzz when Claude finishes a note or sends something. Off: it shows up quietly.</string>
 </resources>

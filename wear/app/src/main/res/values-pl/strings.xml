@@ -109,4 +109,26 @@
     <string name="commit_it">Zrób commit</string>
     <string name="run_the_tests">Uruchom testy</string>
     <string name="undo_that">Cofnij to</string>
+    <string name="photo">Zdjęcie</string>
+    <string name="recording">Nagranie</string>
+    <string name="record_sound">Nagraj dźwięk</string>
+    <string name="tap_to_remove">Stuknij, aby usunąć</string>
+    <string name="too_big_to_send">To zdjęcie jest za duże, żeby je wysłać.</string>
+    <string name="file_not_sent">(Nie udało się wysłać: %1$s. Przekaźnik go nie przyjął.)</string>
+    <string name="delete_unsent_q">Usunąć tę notatkę? Nie została wysłana.</string>
+    <string name="save_to_photos">Zapisz w Zdjęciach</string>
+    <string name="sent_to_photos">Wysłano do Zdjęć</string>
+    <string name="too_big_for_photos">Za duże dla Zdjęć</string>
+    <string name="sending">Wysyłanie…</string>
+    <string name="photos_hint">Mac doda je do Zdjęć.</string>
+    <string name="paused">Wstrzymano</string>
+    <string name="start_recording">Zacznij nagrywać</string>
+    <string name="stop_recording">Zatrzymaj nagrywanie</string>
+    <string name="record_hint">Nagrywa dźwięk, który wyślesz Claude’owi z następną notatką.</string>
+    <string name="microphone_off">Hand-Off nie ma dostępu do mikrofonu. Zezwól w Ustawienia → Aplikacje → Hand-Off → Uprawnienia.</string>
+    <string name="screenshots_setting_footer">Claude wysyła zrzut ekranu lub klip z tym, co zmienił. Dla notatek wysłanych od teraz.</string>
+    <string name="computer_use">Używanie komputera</string>
+    <string name="computer_use_footer">Claude może widzieć ekran Maca i używać jego myszy i klawiatury, jeśli Mac na to pozwala (handoff lab screen-control on). Dla notatek wysłanych od teraz.</string>
+    <string name="notifications">Powiadomienia</string>
+    <string name="notifications_footer">Wibracja, gdy Claude skończy notatkę lub coś wyśle. Wyłączone: pojawia się po cichu.</string>
 </resources>

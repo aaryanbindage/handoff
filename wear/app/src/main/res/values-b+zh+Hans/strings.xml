@@ -106,4 +106,26 @@
     <string name="commit_it">提交</string>
     <string name="run_the_tests">运行测试</string>
     <string name="undo_that">撤销</string>
+    <string name="photo">照片</string>
+    <string name="recording">录音</string>
+    <string name="record_sound">录制声音</string>
+    <string name="tap_to_remove">轻点移除</string>
+    <string name="too_big_to_send">这张照片太大，无法发送。</string>
+    <string name="file_not_sent">（无法发送：%1$s。中继没有接受。）</string>
+    <string name="delete_unsent_q">删除这条笔记？它还没有发送。</string>
+    <string name="save_to_photos">存储到照片</string>
+    <string name="sent_to_photos">已发送到照片</string>
+    <string name="too_big_for_photos">太大，无法存到照片</string>
+    <string name="sending">正在发送…</string>
+    <string name="photos_hint">你的 Mac 会把它添加到照片。</string>
+    <string name="paused">已暂停</string>
+    <string name="start_recording">开始录音</string>
+    <string name="stop_recording">停止录音</string>
+    <string name="record_hint">录制一段声音，随下一条笔记发给 Claude。</string>
+    <string name="microphone_off">Hand-Off 无法使用麦克风。请在设置 → 应用 → Hand-Off → 权限中允许。</string>
+    <string name="screenshots_setting_footer">Claude 会发送它所改动内容的截图或片段。适用于从现在起发送的便签。</string>
+    <string name="computer_use">使用电脑</string>
+    <string name="computer_use_footer">如果你的 Mac 允许(handoff lab screen-control on),Claude 可以查看 Mac 的屏幕并使用鼠标和键盘。适用于从现在起发送的便签。</string>
+    <string name="notifications">通知</string>
+    <string name="notifications_footer">Claude 完成笔记或发送内容时振动。关闭：静静地显示。</string>
 </resources>
