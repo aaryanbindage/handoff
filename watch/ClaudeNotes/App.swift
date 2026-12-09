@@ -1600,7 +1600,7 @@ struct EditorView: View {
                                 }
                                 .font(.caption2)
                                 if let answer = note.answer {
-                                    Text(answer).font(.caption2).foregroundStyle(.secondary).lineLimit(4)
+                                    Text(answer).font(.caption2).foregroundStyle(.secondary)
                                 }
                             }
                             Spacer(minLength: 4)

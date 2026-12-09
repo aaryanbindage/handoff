@@ -549,7 +549,7 @@ fun IdeasScreen(nav: NavHostController, jot: Boolean, jotHandled: () -> Unit) {
                                 android.text.format.DateUtils.MINUTE_IN_MILLIS, android.text.format.DateUtils.FORMAT_ABBREV_RELATIVE).toString(),
                                 style = MaterialTheme.typography.bodySmall, color = Color.Gray, maxLines = 1)
                         }
-                        note.answer?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Color.Gray, maxLines = 4, overflow = TextOverflow.Ellipsis) }
+                        note.answer?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Color.Gray) }
                     }
                     Icon(if (note.sent) Icons.Default.CheckCircle else Icons.Default.Schedule,
                         contentDescription = stringResource(if (note.sent) R.string.delivered else R.string.waiting_to_send),

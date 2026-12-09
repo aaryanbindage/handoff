@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/maxvbuda/handoff/actions/workflows/test.yml/badge.svg)](https://github.com/maxvbuda/handoff/actions/workflows/test.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) ![Version](https://img.shields.io/badge/version-3.4.0-informational) ![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen) ![watchOS](https://img.shields.io/badge/watchOS-26-black)
 
-Jot ideas on your Apple Watch. Claude Code works on them while you're away. **The watch never shows Claude's response**, so there's nothing to get pulled into. It's a scratchpad that hands off and goes quiet. The only things that come back are Claude's one-line suggestion for what to do next, which you can send with **Accept suggestion**, and a screenshot when Claude changed something you can look at.
+Jot ideas on your Apple Watch. Claude Code works on them while you're away. **The watch never shows Claude's full response**, so there's nothing to get pulled into. It's a scratchpad that hands off and goes quiet: it doesn't buzz unless you turn on **Notifications** in Settings. What comes back is Claude's summary under each note (for a question, the answer), Claude's one-line suggestion for what to do next, which you can send with **Accept suggestion**, and a screenshot when Claude changed something you can look at.
 
 ```
 Watch (dictate/scribble) ──AES-GCM──▶ ntfy topic ──▶ handoff plugin ──channel──▶ Claude Code session

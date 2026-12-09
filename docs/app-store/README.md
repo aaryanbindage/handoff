@@ -39,7 +39,7 @@ Keep the hyphen. "Handoff" as one word is an Apple trademark (App Review Guideli
 >
 > Think of a fix or a feature while you're out? Dictate or scribble it on your watch and tap send. It goes straight to the Claude Code session running on your Mac, which starts working on it. When you get home, it's done.
 >
-> • Made for quick thoughts: no responses to read on your wrist, nothing to get pulled into. Just a tap and a checkmark.
+> • Made for quick thoughts: when Claude finishes, you see its summary under your note, and nothing else to get pulled into. The watch stays quiet unless you turn notifications on.
 > • Accept a suggestion: when a task is finished, your Mac can suggest the next step. Tap once to send it.
 > • Several projects: pick which chat a note goes to, or start a new one in any project folder on your Mac.
 > • Private by design: notes are end-to-end encrypted on the watch with a key only your watch and Mac share. The relay in between only ever sees scrambled data. No accounts, no analytics, no tracking.
@@ -50,7 +50,7 @@ Keep the hyphen. "Handoff" as one word is an Apple trademark (App Review Guideli
 > /plugin marketplace add maxvbuda/handoff
 > /plugin install handoff@handoff
 > 2. Run /handoff:setup. Claude installs the handoff command for you.
-> 3. Run /handoff:pair and type the code into Hand-Off on your watch.
+> 3. Open Hand-Off on your watch, run /handoff:pair, and give Claude the code the watch shows.
 > 4. Run handoff start in your project folder, then send your first idea.
 >
 > Help and source code: github.com/maxvbuda/handoff

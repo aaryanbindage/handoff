@@ -254,6 +254,21 @@ describe('delivery', () => {
     assert.equal(saved.suggestion, 'add tests for it')
   })
 
+  test('watch_note_done sends a long summary whole, and cuts a huge one to fit a relay message', async () => {
+    for (const [text, whole] of [['ż'.repeat(800), true], ['word '.repeat(3000), false]]) {
+      const n = note('long answer')
+      await post(cfg.topicURL, seal(n, cfg.key))
+      await s.waitFor(pushFor(n.id))
+      await s.request('tools/call', { name: 'watch_note_done', arguments: { note_id: n.id, summary: text, suggestion: 'next' } })
+      const evs = (await (await fetch(`${cfg.topicURL}-s/json?poll=1&since=all`)).text()).trim().split('\n').map(l => JSON.parse(l))
+      const ev = evs.find(e => e.message && openBox(e.message, cfg.key).note === n.id)
+      assert.ok(ev && Buffer.byteLength(ev.message) <= 4096) // inline, where the watch reads it
+      const got = openBox(ev.message, cfg.key)
+      if (whole) assert.equal(got.a, text)
+      else { assert.ok(got.a.endsWith('…') && got.a.length > 1500); assert.equal(got.s, 'next') }
+    }
+  })
+
   test('watch_note_done sends an encrypted screenshot to <topic>-i, as a relay attachment', async () => {
     const n = note('make the button blue')
     await post(cfg.topicURL, seal(n, cfg.key))

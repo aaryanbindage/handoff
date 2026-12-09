@@ -4,7 +4,7 @@
 
 Everything in this section is on the Pixel Watch (Wear OS) too, which is now version 1.5. There, Photo only shows if the watch has an app that can pick a photo, and you delete a waiting note by tapping it.
 
-- **What Claude did, under each note:** when Claude finishes a note, its short summary (a sentence or two) shows under that note in the list. Older watch apps keep working as before.
+- **What Claude did, under each note:** when Claude finishes a note, its summary shows in full under that note in the list (for a question, the whole answer). Older watch apps keep working as before.
 - **Notifications switch:** Settings → **Notifications** decides whether the watch buzzes when Claude finishes a note or sends something (a summary, screenshot, question or recap). It starts **off**, so things show up quietly and you can stay focused.
 - `handoff host 1`, `2` or `3` answers the host's question (just host, host and start a chat, host and open a chat) on the command line instead of asking.
 - **Send a photo:** tap **Photo** under the note to pick one from the watch's photos. It goes with your note (or on its own), and Claude gets it as a file it can look at.

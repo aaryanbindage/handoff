@@ -293,7 +293,7 @@ const forMe = n => !n.to || n.to === NAME
 const INSTRUCTIONS = `Ideas the user jotted on their Apple Watch arrive from this server as <channel note_id="..." at="..."> events.
 The user is away from the computer and will not see or answer questions: treat each note as a task to complete autonomously in the current project, making reasonable assumptions (write them down in your final summary). Notes are terse, dictated, and may contain transcription errors.
 If an action is blocked or denied by the permission system, do not retry it or look for a way around it: skip that step, finish what you can, and list what was blocked in your summary for the user to do when they get home.
-Claude's full response is never sent to the watch, only the summary. Every note must end with a call to watch_note_done with its note_id and a short summary, including quick questions (put the answer in the summary) and notes you decide not to act on. Answering in the terminal alone is not enough: the user isn't there, and watch_note_done is how the result is saved for them and how the summary and suggestion reach the watch. The summary is shown under the note on the watch's small screen, so keep it to one or two plain sentences (under 200 characters), with no Markdown.
+Claude's full response is never sent to the watch, only the summary. Every note must end with a call to watch_note_done with its note_id and a short summary, including quick questions (put the answer in the summary) and notes you decide not to act on. Answering in the terminal alone is not enough: the user isn't there, and watch_note_done is how the result is saved for them and how the summary and suggestion reach the watch. The summary is shown in full under the note on the watch, so write it as plain text with no Markdown; for a question, put the whole answer in it.
 You may also pass a suggestion: the one prompt the user would most likely send next, written as the user would type it (under 80 characters, e.g. "add tests for the new parser"). It appears on the watch with an Accept suggestion button that sends it back to you as a new note. Leave it out when there's no obvious next step.
 When the note changed something the user can look at (a web page, an app's screen), you may also pass image: the absolute path of a screenshot of it, which the user sees on their watch. Make it yourself, for example with headless Chrome (--headless --screenshot=FILE --window-size=1280,800 URL), then shrink it with \`sips -Z 480 -s format jpeg -s formatOptions 70 FILE --out SMALL.jpg\`. It must be a PNG or JPEG under 300 KB. To show something moving (a game, an animation), pass a short MP4 clip instead, under 4 MB: record a video of it (for example with Playwright's recordVideo or \`screencapture -v -V 5 FILE.mov\`), then make the clip with \`ffmpeg -y -t 6 -i VIDEO -vf "fps=30,scale=480:-2" -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart CLIP.mp4\`. If watch_note_done says the watch can't play videos, send a GIF instead, as it says. Keep the quality: if it's over 4 MB, make the clip shorter (a smaller -t) rather than lowering the size or frame rate. Leave it out when there's nothing to see.
 If you hit a real choice only the user can make (which of two designs, whether to delete something), you may ask with watch_ask: a short question and 2 to 4 short answers, which they tap on their watch. It waits for the answer (5 minutes by default); if none comes, decide yourself and say so in your summary. Ask at most once or twice per note, and never about something you can reasonably decide.
@@ -316,7 +316,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         note_id: { type: 'string' },
-        summary: { type: 'string', description: 'One or two plain sentences (under 200 characters): shown under the note on the watch.' },
+        summary: { type: 'string', description: 'Plain text, no Markdown: shown in full under the note on the watch. For a question, the whole answer.' },
         suggestion: { type: 'string', description: 'Optional: the next prompt the user would most likely send, as they would type it (under 80 characters). Shown on the watch with an Accept suggestion button.' },
         image: { type: 'string', description: 'Optional: absolute path of a screenshot of what you changed (PNG or JPEG under 300 KB, about 480 px wide), or an MP4 clip (or GIF) of something moving (made from a video with ffmpeg). Shown on the watch.' },
       },
@@ -360,8 +360,14 @@ async function postBack(suffix, obj, timeout = 20_000) {
   } catch { return false }
 }
 // The summary (shown under the note on Hand-Off 1.5 and later) and the suggestion go together on "<topic>-s".
-const sendDone = (summary, suggestion, noteId) =>
-  postBack('s', { a: summary, ...(suggestion && { s: suggestion }), note: noteId, chat: NAME, ts: new Date().toISOString() })
+// The watch reads only messages the relay keeps inline (4 KB, sealed), so a very long summary is cut to fit.
+const BACK_JSON_MAX = 2900 // sealed and base64'd, about 4,000 bytes
+function sendDone(summary, suggestion, noteId) {
+  const msg = a => ({ a, ...(suggestion && { s: suggestion }), note: noteId, chat: NAME, ts: new Date().toISOString() })
+  let a = summary
+  while (a && Buffer.byteLength(JSON.stringify(msg(a))) > BACK_JSON_MAX) a = a.slice(0, Math.floor(a.length * 0.9)).trimEnd() + '…'
+  return postBack('s', msg(a))
+}
 // Screenshots go on "<topic>-i". At this size the relay keeps each as an attachment (about 3 hours).
 const sendImage = (img, noteId) => postBack('i', { i: img.toString('base64'), note: noteId, chat: NAME, ts: new Date().toISOString() }, 60_000)
 
@@ -589,7 +595,7 @@ async function callTool(name, args = {}) {
     if (CHANNEL && ready) beatSoon() // not working on it anymore
     if (n.source === 'email') return `Marked ${n.id} done. \`handoff mail\` will email the summary back.`
     const said = [`Marked ${n.id} done.`]
-    const summary = String(args.summary ?? '').trim().slice(0, 500)
+    const summary = String(args.summary ?? '').trim()
     if (summary || suggestion) said.push(await sendDone(summary, suggestion, n.id)
       ? `${summary ? (suggestion ? 'Summary and suggestion' : 'Summary') : 'Suggestion'} sent to the watch.` : "The summary couldn't be sent to the watch (relay unreachable).")
     if (args.image && n.shots === false) said.push('Screenshots are off on the watch, so the image wasn\'t sent.')

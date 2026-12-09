@@ -725,7 +725,7 @@ function host(root) {
     const prompt = `${n.rescued ? RESCUED : ''}${n.text}\n\n---\nThis is a note the user jotted on their Apple Watch (note_id=${n.id}). They are away and ` +
       'will not see or answer questions: do it autonomously in this project, making reasonable assumptions. If an action is ' +
       `blocked by the permission system, skip it and mention it. When finished, call watch_note_done with note_id ${n.id}, ` +
-      'a short summary (one or two plain sentences: it is shown on their watch), optionally a suggestion (the next prompt they would likely send)' +
+      'a summary (plain text, shown in full on their watch; for a question, the whole answer), optionally a suggestion (the next prompt they would likely send)' +
       (n.shots === false ? ' (they turned screenshots off on the watch: no image). ' : ' and, if it changed something ') +
       (n.shots === false ? '' : 'they can look at, image: the path of a small screenshot of it (PNG or JPEG under 300 KB), or of an MP4 clip if it moves (ffmpeg -y -t 6 -i VIDEO -vf "fps=30,scale=480:-2" -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart CLIP.mp4; if the watch can\'t play videos, watch_note_done says to send a GIF instead). ') +
       'If you reach a real choice only they can make, you may ask once with watch_ask (they tap an answer on the watch).'
