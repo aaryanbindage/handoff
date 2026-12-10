@@ -16,8 +16,10 @@ with the lid closed. None of them is on unless you install it, and each one come
 
 Deskhand is included with its maker's permission. LidWake isn't bundled: installing it clones
 [aaryanbindage/Lidwake](https://github.com/aaryanbindage/Lidwake) into `~/.claude-watch-notes/lidwake` (or
-`git pull`s that clone if it's already there), so you always get its current version. Its own README
-explains it.
+pulls that clone if it's already there). After that Handoff keeps it up to date: once a day, when a chat
+or host starts, it pulls LidWake, and when that brings a new version it runs LidWake's installer again (at a
+terminal, since it asks for your Mac password, and not while a LidWake session runs; otherwise it tells you
+to run `handoff extras install lidwake`). Its own README explains it.
 
 ## What the install does
 
