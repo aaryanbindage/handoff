@@ -1131,7 +1131,8 @@ function screenControl(sub, arg) {
 //   screen     Handoff's own screen tools (mcp__screen__*), for chats Handoff opens
 //   deskhand   Karam Lamba's Deskhand as the `computer` tool, in every Claude Code chat
 //   cover      a fake lock screen: the Mac never really locks, so Claude can still use the screen
-//   lidwake    LidWake (github.com/aaryanbindage/Lidwake): keeps the Mac running with the lid closed
+//   lidwake    LidWake (github.com/aaryanbindage/Lidwake): keeps the Mac running with the lid closed.
+//              Not bundled: it's cloned from its own repo (and pulled when installed again).
 function extrasCommand(sub, name, ...args) {
   const NAMES = ['screen', 'deskhand', 'cover', 'lidwake', 'whisper']
   const src = file => fileURLToPath(new URL(`../extras/${file}`, import.meta.url))
@@ -1142,6 +1143,8 @@ function extrasCommand(sub, name, ...args) {
   const LIFT = `"${COVER}" lift 120`
   const LIFT_TOOLS = 'mcp__computer__computer|mcp__screen__.*|Bash' // Bash: only screencapture lifts it (cover lift checks)
   const LIDWAKE = '/usr/local/bin/lidwake'
+  const LIDWAKE_REPO = 'https://github.com/aaryanbindage/Lidwake.git'
+  const LIDWAKE_SRC = path.join(DIR, 'lidwake') // a clone of LIDWAKE_REPO
   const saveExtras = more => {
     fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
     const next = { ...extras(), ...more }
@@ -1150,6 +1153,19 @@ function extrasCommand(sub, name, ...args) {
   }
   const sh = (file, argv, opts = {}) => { try { return execFileSync(file, argv, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], ...opts }) } catch { return null } }
   const mac = () => { if (process.platform !== 'darwin') { console.error('The extras only work on a Mac.'); process.exit(1) } }
+  // LidWake's current version from its own repo: cloned the first time, pulled after that.
+  const lidwakeSource = () => {
+    if (!sh('git', ['--version'])) { console.error('LidWake needs git: run xcode-select --install, then try again.'); process.exit(1) }
+    try {
+      if (fs.existsSync(path.join(LIDWAKE_SRC, '.git'))) execFileSync('git', ['-C', LIDWAKE_SRC, 'pull', '--ff-only'], { stdio: 'inherit' })
+      else {
+        fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
+        fs.rmSync(LIDWAKE_SRC, { recursive: true, force: true })
+        execFileSync('git', ['clone', '--depth', '1', LIDWAKE_REPO, LIDWAKE_SRC], { stdio: 'inherit' })
+      }
+    } catch { console.error(`Couldn't get LidWake from ${LIDWAKE_REPO} (see above).`); process.exit(1) }
+    return LIDWAKE_SRC
+  }
 
   // ~/.claude/settings.json: the permission and hook these extras need, added and taken away again.
   const SETTINGS = path.join(os.homedir(), '.claude', 'settings.json')
@@ -1264,18 +1280,17 @@ function extrasCommand(sub, name, ...args) {
     },
     lidwake() {
       mac()
-      if (fs.existsSync(LIDWAKE)) {
+      // Installed some other way: leave it be. Installed by us: pull the latest and run its installer again.
+      if (fs.existsSync(LIDWAKE) && !fs.existsSync(path.join(LIDWAKE_SRC, '.git'))) {
         saveExtras({ lidwake: true })
         console.log(`LidWake is already installed (${LIDWAKE}). Handoff now starts it while a chat or host runs on battery-powered\n` +
           'MacBooks, until Handoff stops or the battery is at 10%.')
         return
       }
-      // install.sh builds next to itself, and the package folder may not be writable: run it from a copy.
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'lidwake-'))
-      fs.cpSync(src('lidwake'), tmp, { recursive: true })
-      try { execFileSync('bash', [path.join(tmp, 'install.sh')], { stdio: 'inherit', cwd: tmp }) }
+      // install.sh builds next to itself, which is fine in our own clone.
+      const dir = lidwakeSource()
+      try { execFileSync('bash', [path.join(dir, 'install.sh')], { stdio: 'inherit', cwd: dir }) }
       catch { console.error('LidWake did not install (see above).'); process.exit(1) }
-      finally { fs.rmSync(tmp, { recursive: true, force: true }) }
       sh(LIDWAKE, ['claude-hook', '--install'], { stdio: 'inherit' })
       saveExtras({ lidwake: true })
       console.log('\nLidWake keeps the Mac running with the lid closed. Handoff starts it while a chat or host runs, until\n' +
@@ -1308,8 +1323,9 @@ function extrasCommand(sub, name, ...args) {
     lidwake() {
       mac()
       saveExtras({ lidwake: undefined })
-      if (!fs.existsSync(LIDWAKE)) { console.log('LidWake is not installed.'); return }
-      execFileSync('bash', [src('lidwake/uninstall.sh')], { stdio: 'inherit' })
+      if (!fs.existsSync(LIDWAKE)) { fs.rmSync(LIDWAKE_SRC, { recursive: true, force: true }); console.log('LidWake is not installed.'); return }
+      execFileSync('bash', [path.join(lidwakeSource(), 'uninstall.sh')], { stdio: 'inherit' })
+      fs.rmSync(LIDWAKE_SRC, { recursive: true, force: true })
     },
   }
 

@@ -12,11 +12,12 @@ with the lid closed. None of them is on unless you install it, and each one come
 | [`screen`](screen/) | Screen tools (`mcp__screen__*`) for the chats Handoff opens: screenshots, mouse, keyboard | Handoff |
 | [`deskhand`](deskhand/) | Deskhand as Claude's `computer` tool, in every Claude Code chat | Karam Lamba (MIT) |
 | [`cover`](cover/) | A fake lock screen: the Mac never really locks, so Claude can still use the screen | Handoff |
-| [`lidwake`](lidwake/) | Keeps the Mac running with the lid closed and no monitor | [aaryanbindage/Lidwake](https://github.com/aaryanbindage/Lidwake) |
+| `lidwake` | Keeps the Mac running with the lid closed and no monitor | [aaryanbindage/Lidwake](https://github.com/aaryanbindage/Lidwake) |
 
-Deskhand and LidWake are included with their makers' permission. LidWake here is a copy of
-[aaryanbindage/Lidwake](https://github.com/aaryanbindage/Lidwake) at `d32bfbf` (without its relay server,
-which you only need to host your own); its own README explains it.
+Deskhand is included with its maker's permission. LidWake isn't bundled: installing it clones
+[aaryanbindage/Lidwake](https://github.com/aaryanbindage/Lidwake) into `~/.claude-watch-notes/lidwake` (or
+`git pull`s that clone if it's already there), so you always get its current version. Its own README
+explains it.
 
 ## What the install does
 
@@ -25,7 +26,8 @@ which you only need to host your own); its own README explains it.
   to Claude Code as the `computer` MCP server (user scope) and allows `mcp__computer__computer`.
 - **cover**: builds `cover` with `clang` into `~/.claude-watch-notes/bin`, starts it at login (LaunchAgent
   `com.handoff.cover`), and adds a Claude Code hook that lifts it while Claude uses the screen.
-- **lidwake**: runs LidWake's own installer (it asks for your password once, for a sudoers rule that lets
+- **lidwake**: clones or pulls [aaryanbindage/Lidwake](https://github.com/aaryanbindage/Lidwake) (needs
+  `git`), runs its own installer (it asks for your password once, for a sudoers rule that lets
   it run `pmset -a disablesleep 0|1`), then its Claude Code hook.
 
 Changes to `~/.claude/settings.json` are backed up first, to `settings.json.handoff-backup`.
