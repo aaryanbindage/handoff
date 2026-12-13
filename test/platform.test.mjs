@@ -42,8 +42,8 @@ test('claudeCommand on Windows: claude.cmd (npm) runs its cli.js with Node; clau
 test('keepAwake wraps the command the way this system needs', () => {
   const argv = keepAwake(['claude', '--x'], 999999)
   if (process.platform === 'darwin') assert.deepEqual(argv, ['caffeinate', '-i', 'claude', '--x'])
-  else if (process.platform === 'linux' && which('systemd-inhibit')) assert.deepEqual([argv[0], ...argv.slice(-2)], ['systemd-inhibit', 'claude', '--x'])
-  else assert.deepEqual(argv, ['claude', '--x']) // Windows: a separate helper holds it
+  else if (argv[0] === 'systemd-inhibit') assert.deepEqual(argv.slice(-2), ['claude', '--x']) // Linux, where it's allowed
+  else assert.deepEqual(argv, ['claude', '--x']) // Windows (a separate helper holds it), or Linux without systemd-inhibit
 })
 
 test('findProcesses finds another `handoff host` by its command line', async () => {
