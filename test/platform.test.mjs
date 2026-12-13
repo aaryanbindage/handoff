@@ -84,3 +84,31 @@ test('handoff start runs Claude Code (kept awake) with Handoff\'s server, on thi
   assert.equal(mcp.mcpServers.handoff.command, process.execPath)
   assert.ok(fs.existsSync(mcp.mcpServers.handoff.args[0]))
 })
+
+test('relay keep (the Windows login item\'s supervisor) runs the agent and starts it again when it stops', async () => {
+  const home = tmp(), dir = path.join(home, '.claude-watch-notes'), agents = path.join(dir, 'agents')
+  fs.mkdirSync(agents, { recursive: true })
+  const log = path.join(dir, 'agent.log')
+  fs.writeFileSync(path.join(agents, 'test.agent.json'), JSON.stringify({ args: [process.execPath, '-e', 'console.log("ran")'], logFile: log, every: 0.2 }))
+  const keep = spawn(process.execPath, [CLI, 'relay', 'keep', 'test.agent'], { env: { ...process.env, CLAUDE_WATCH_NOTES_DIR: dir, CLAUDE_WATCH_NOTES_NO_WHISPER: '1' }, stdio: 'ignore', windowsHide: true })
+  try {
+    const end = Date.now() + 10_000
+    let runs = 0
+    while (Date.now() < end && (runs = (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').match(/ran/g) || [] : []).length) < 3) await sleep(100)
+    assert.ok(runs >= 3, `ran ${runs} times`)
+    assert.equal(Number(fs.readFileSync(path.join(agents, 'test.agent.pid'), 'utf8')), keep.pid)
+    // A second supervisor for the same label leaves it to the first.
+    const again = spawnSync(process.execPath, [CLI, 'relay', 'keep', 'test.agent'], { env: { ...process.env, CLAUDE_WATCH_NOTES_DIR: dir }, timeout: 10_000 })
+    assert.equal(again.status, 0)
+  } finally { keep.kill() }
+})
+
+test('transcription setup off macOS says what to install when whisper-cli or ffmpeg is missing', { skip: process.platform === 'darwin' }, () => {
+  const home = tmp()
+  const r = spawnSync(process.execPath, [CLI, 'extras', 'install', 'whisper'], {
+    encoding: 'utf8', timeout: 30_000, env: { ...process.env, PATH: path.dirname(process.execPath), HOME: home, USERPROFILE: home, CLAUDE_WATCH_NOTES_DIR: path.join(home, '.claude-watch-notes') },
+  })
+  assert.equal(r.status, 1, r.stdout + r.stderr)
+  assert.match(r.stderr, /whisper-cli/)
+  assert.match(r.stderr, WINDOWS ? /winget install ffmpeg/ : /package manager/)
+})

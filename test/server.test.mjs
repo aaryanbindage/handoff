@@ -458,6 +458,18 @@ describe('approvals from the watch (permission relay)', () => {
     await s.stop()
   })
 
+  test('Open on computer off macOS looks for this chat\'s window (console on Windows, xdotool on Linux)', { skip: MAC && 'macOS has its own test' }, async () => {
+    const dir = tmpDir(); const cfg = pairDir(dir)
+    const s = startServer(dir, { env: { CLAUDE_WATCH_NOTES_NAME: 'website', DISPLAY: '' } })
+    await s.ready
+    await connected(`${cfg.topic}-v`)
+    await post(`${cfg.topicURL}-v`, seal({ open: 'website', ts: new Date().toISOString() }, cfg.key))
+    const end = Date.now() + 20_000
+    while (!/watch: open/.test(s.stderr) && Date.now() < end) await sleep(100)
+    assert.match(s.stderr, WIN ? /watch: open( failed)? / : /watch: open needs X11 and xdotool/)
+    await s.stop()
+  })
+
   test('Stop on the watch tells this chat to wrap up the note it is working on', async () => {
     const dir = tmpDir(); const cfg = pairDir(dir)
     const s = startServer(dir, { env: { CLAUDE_WATCH_NOTES_NAME: 'website' } })

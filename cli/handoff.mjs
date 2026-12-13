@@ -22,7 +22,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { WINDOWS, claudeCommand, findProcesses, keepAwake, openTerminalWindow } from './platform.mjs'
+import { MAC, WINDOWS, which, claudeCommand, findProcesses, keepAwake, openTerminalWindow } from './platform.mjs'
 import { CONFIG, DIR, NOTES, OWN_RELAY, alive, ownRelay, events, noteFile, open, readConfig, RESCUED, housekeeping, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from '../server/relay.mjs'
 
 const SERVER = fileURLToPath(new URL('../server/handoff.mjs', import.meta.url))
@@ -120,9 +120,22 @@ function lidAwake() {
 // (tried again a day later if it failed), or in front with `handoff extras install whisper`.
 const WHISPER_DIR = path.join(DIR, 'whisper')
 const WHISPER_MODEL = 'ggml-small.bin' // multilingual (Polish too), 466 MB
-const whisperCli = () => ['/opt/homebrew/bin/whisper-cli', '/usr/local/bin/whisper-cli'].find(f => fs.existsSync(f))
+// On macOS Homebrew installs whisper-cpp; on Linux and Windows, whisper-cli and ffmpeg come from your package
+// manager or whisper.cpp's releases (see WHISPER_HOW), and Handoff only downloads the model.
+const whisperCli = () => MAC ? ['/opt/homebrew/bin/whisper-cli', '/usr/local/bin/whisper-cli'].find(f => fs.existsSync(f)) : which('whisper-cli')
+const WHISPER_URL = `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${WHISPER_MODEL}`
+const WHISPER_HOW = WINDOWS
+  ? 'Install ffmpeg (winget install ffmpeg), and put whisper-cli.exe on your PATH: it is in whisper-bin-x64.zip at\n' +
+    'https://github.com/ggml-org/whisper.cpp/releases. Then run: handoff extras install whisper'
+  : 'Install ffmpeg and whisper.cpp\'s whisper-cli (your package manager may call it whisper-cpp, or build it from\n' +
+    'https://github.com/ggml-org/whisper.cpp) so both are on your PATH. Then run: handoff extras install whisper'
 const brewPath = () => ['/opt/homebrew/bin/brew', '/usr/local/bin/brew'].find(f => fs.existsSync(f))
-const whisperReady = () => !!whisperCli() && fs.existsSync(path.join(WHISPER_DIR, WHISPER_MODEL))
+const whisperReady = () => !!whisperCli() && (MAC || !!which('ffmpeg')) && fs.existsSync(path.join(WHISPER_DIR, WHISPER_MODEL))
+// Downloads the model with Node, for Linux and Windows (no curl or sh needed): to .part, then renamed.
+const MODEL_DOWNLOAD = `const fs = require('fs'); const [url, out] = process.argv.slice(1);
+fetch(url).then(async r => { if (!r.ok) throw new Error('HTTP ' + r.status);
+  await require('stream/promises').pipeline(require('stream').Readable.fromWeb(r.body), fs.createWriteStream(out + '.part'));
+  fs.renameSync(out + '.part', out); console.log('Downloaded ' + out) }).catch(e => { console.error(e.message); process.exit(1) })`
 function whisperScript() {
   const brew = brewPath()
   const model = path.join(WHISPER_DIR, WHISPER_MODEL)
@@ -133,16 +146,18 @@ function whisperScript() {
   ].filter(Boolean).join(' && ')
 }
 function ensureWhisper() {
-  if (process.platform !== 'darwin' || whisperReady() || !brewPath() || extras().whisper === false || process.env.CLAUDE_WATCH_NOTES_NO_WHISPER) return
+  if (whisperReady() || extras().whisper === false || process.env.CLAUDE_WATCH_NOTES_NO_WHISPER) return
+  if (MAC ? !brewPath() : !(whisperCli() && which('ffmpeg'))) return // elsewhere: once you've installed the tools
   const tried = path.join(WHISPER_DIR, 'tried')
   try { if (Date.now() - fs.statSync(tried).mtimeMs < 86_400_000) return } catch {}
   fs.mkdirSync(path.join(DIR, 'logs'), { recursive: true, mode: 0o700 })
   fs.mkdirSync(WHISPER_DIR, { recursive: true, mode: 0o700 })
   fs.writeFileSync(tried, '')
   const log = fs.openSync(path.join(DIR, 'logs', 'whisper.log'), 'a')
-  spawn('/bin/sh', ['-c', whisperScript()], { detached: true, stdio: ['ignore', log, log] }).unref()
-  console.log('Setting up transcription of the sounds you record on the watch, in the background (whisper-cpp\n' +
-    'and a 466 MB speech model). Log: ~/.claude-watch-notes/logs/whisper.log\n')
+  if (MAC) spawn('/bin/sh', ['-c', whisperScript()], { detached: true, stdio: ['ignore', log, log] }).unref()
+  else spawn(process.execPath, ['-e', MODEL_DOWNLOAD, WHISPER_URL, path.join(WHISPER_DIR, WHISPER_MODEL)], { detached: true, stdio: ['ignore', log, log], windowsHide: true }).unref()
+  console.log(`Setting up transcription of the sounds you record on the watch, in the background (${MAC ? 'whisper-cpp\nand ' : ''}a 466 MB speech model). ` +
+    `Log: ${path.join(DIR, 'logs', 'whisper.log').replace(os.homedir(), '~')}\n`)
 }
 if (['start', 'host', 'pair'].includes(cmd)) ensureWhisper()
 
@@ -223,7 +238,7 @@ if (cmd === 'start') {
 } else if (cmd === 'mail') {
   mail(rest[0])
 } else if (cmd === 'relay') {
-  setImmediate(() => relay(rest[0])) // after the rest of this file has run: relay() uses its constants
+  setImmediate(() => relay(rest[0], rest[1])) // after the rest of this file has run: relay() uses its constants
 } else if (cmd === 'inbox') {
   toolCall('watch_inbox', {}, 3000)
 } else if (cmd === 'done') {
@@ -929,7 +944,8 @@ function zrok() {
   // zrok 2 is `zrok2` from zrok's own installer and `zrok` from Homebrew.
   for (const z of ['zrok2', 'zrok', '/opt/homebrew/bin/zrok2', '/opt/homebrew/bin/zrok', '/usr/local/bin/zrok2', '/usr/local/bin/zrok']) {
     // A full path: login items don't get your PATH.
-    try { execFileSync(z, ['version'], { stdio: 'ignore' }); return z.includes('/') ? z : execFileSync('/usr/bin/which', [z], { encoding: 'utf8' }).trim() } catch {}
+    const full = path.isAbsolute(z) ? (fs.existsSync(z) ? z : null) : which(z)
+    try { if (full) { execFileSync(full, ['version'], { stdio: 'ignore', windowsHide: true }); return full } } catch {}
   }
   return null
 }
@@ -939,8 +955,11 @@ async function healthy(url) {
 }
 
 // A login item that runs `args` and runs it again whenever it stops (at most every `every` seconds);
-// output goes to `logFile`.
+// output goes to `logFile`. macOS: a launchd agent. Linux: a systemd user service. Windows: a hidden
+// supervisor (`handoff relay keep LABEL`) started now and at login from the Run key.
 function startAgent(label, args, logFile, every = 10) {
+  if (process.platform === 'linux') return startSystemdAgent(label, args, logFile, every)
+  if (WINDOWS) return startWindowsAgent(label, args, logFile, every)
   const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;')
   fs.mkdirSync(path.dirname(plistFor(label)), { recursive: true })
   fs.writeFileSync(plistFor(label), `<?xml version="1.0" encoding="UTF-8"?>
@@ -965,16 +984,95 @@ function startAgent(label, args, logFile, every = 10) {
     }
   }
 }
-// Stops a login item and waits until launchd has let go of it.
+// Stops a login item (and with `remove`, so it doesn't start at login again).
 function stopAgent(label, remove = true) {
+  if (process.platform === 'linux') return stopSystemdAgent(label, remove)
+  if (WINDOWS) return stopWindowsAgent(label, remove)
   try { execFileSync('launchctl', ['bootout', `gui/${process.getuid()}/${label}`], { stdio: 'ignore' }) } catch {}
   for (let i = 0; i < 20 && loaded(label); i++) sleepSync(500)
   if (remove) fs.rmSync(plistFor(label), { force: true })
 }
 const loaded = label => { try { execFileSync('launchctl', ['print', `gui/${process.getuid()}/${label}`], { stdio: 'ignore' }); return true } catch { return false } }
+
+// Linux: ~/.config/systemd/user/LABEL.service, restarted whenever it stops. It starts when you log in;
+// to keep it running while you're logged out too: loginctl enable-linger
+const unitFor = label => path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'systemd', 'user', `${label}.service`)
+const systemctl = (...a) => execFileSync('systemctl', ['--user', ...a], { stdio: 'pipe', encoding: 'utf8' })
+function startSystemdAgent(label, args, logFile, every) {
+  const unitQ = v => `"${String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%')}"`
+  fs.mkdirSync(path.dirname(unitFor(label)), { recursive: true })
+  fs.writeFileSync(unitFor(label), `[Unit]
+Description=Handoff ${label}
+After=network-online.target
+
+[Service]
+ExecStart=${args.map(unitQ).join(' ')}
+Environment=${unitQ(`CLAUDE_WATCH_NOTES_DIR=${DIR}`)}
+Restart=always
+RestartSec=${every}
+StandardOutput=append:${logFile}
+StandardError=append:${logFile}
+
+[Install]
+WantedBy=default.target
+`)
+  try {
+    systemctl('daemon-reload')
+    systemctl('enable', `${label}.service`)
+    systemctl('restart', `${label}.service`)
+  } catch (e) {
+    throw new Error(`systemd couldn't start ${label} (${String(e.stderr || e.message).trim()}). Without a systemd user session, ` +
+      `run these yourself and keep them running: ${args.join(' ')}`)
+  }
+}
+function stopSystemdAgent(label, remove) {
+  try { systemctl(remove ? 'disable' : 'stop', ...(remove ? ['--now'] : []), `${label}.service`) } catch {}
+  if (remove) { fs.rmSync(unitFor(label), { force: true }); try { systemctl('daemon-reload') } catch {} }
+}
+
+// Windows: AGENTS_DIR/LABEL.json says what to run; `handoff relay keep LABEL` runs it, again `every` seconds after
+// it stops, with no window. A .vbs in the Run key starts that at login (wscript can start a program hidden).
+const AGENTS_DIR = path.join(DIR, 'agents')
+const RUN_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
+function startWindowsAgent(label, args, logFile, every) {
+  stopWindowsAgent(label, false)
+  fs.mkdirSync(AGENTS_DIR, { recursive: true })
+  fs.writeFileSync(path.join(AGENTS_DIR, `${label}.json`), JSON.stringify({ args, logFile, every }, null, 2))
+  const keep = [process.execPath, fileURLToPath(import.meta.url), 'relay', 'keep', label]
+  const vbs = path.join(AGENTS_DIR, `${label}.vbs`)
+  fs.writeFileSync(vbs, `CreateObject("WScript.Shell").Run "${keep.map(a => `""${a}""`).join(' ')}", 0, False\r\n`)
+  execFileSync('reg.exe', ['add', RUN_KEY, '/v', label, '/t', 'REG_SZ', '/d', `wscript.exe "${vbs}"`, '/f'], { stdio: 'ignore', windowsHide: true })
+  spawn(keep[0], keep.slice(1), { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+}
+function stopWindowsAgent(label, remove) {
+  const pidFile = path.join(AGENTS_DIR, `${label}.pid`)
+  try {
+    const pid = Number(fs.readFileSync(pidFile, 'utf8'))
+    if (pid) execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }) // with what it runs
+  } catch {}
+  fs.rmSync(pidFile, { force: true })
+  if (remove) {
+    try { execFileSync('reg.exe', ['delete', RUN_KEY, '/v', label, '/f'], { stdio: 'ignore', windowsHide: true }) } catch {}
+    for (const ext of ['json', 'vbs']) fs.rmSync(path.join(AGENTS_DIR, `${label}.${ext}`), { force: true })
+  }
+}
+// The supervisor: one per label (the pid file), runs the agent and starts it again when it stops.
+function keepAgent(label) {
+  const def = JSON.parse(fs.readFileSync(path.join(AGENTS_DIR, `${label}.json`), 'utf8'))
+  const pidFile = path.join(AGENTS_DIR, `${label}.pid`)
+  try { const other = Number(fs.readFileSync(pidFile, 'utf8')); if (other && other !== process.pid && alive(other)) return } catch {}
+  fs.writeFileSync(pidFile, String(process.pid))
+  const once = () => {
+    const log = fs.openSync(def.logFile, 'a')
+    const child = spawn(def.args[0], def.args.slice(1), { stdio: ['ignore', log, log], windowsHide: true, env: { ...process.env, CLAUDE_WATCH_NOTES_DIR: DIR } })
+    child.on('error', () => {})
+    child.on('exit', () => { fs.closeSync(log); setTimeout(once, def.every * 1000) })
+  }
+  once()
+}
 const sleepSync = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
-async function relay(sub) {
+async function relay(sub, arg) {
   const settings = readRelaySettings()
   if (!sub) { // the relay itself (the login item runs this)
     const { startRelay } = await import('../server/relay-server.mjs')
@@ -983,6 +1081,7 @@ async function relay(sub) {
     console.log(`Handoff relay on ${r.local}${settings.url ? `, on the internet as ${settings.url}` : ''}`)
     return
   }
+  if (sub === 'keep') return keepAgent(arg) // Windows: the login item's supervisor
   if (sub === 'share') { // the zrok login item runs this
     // When the Mac changes networks or sleeps, zrok can die without telling its servers, and the old
     // share keeps the name: every new try then fails with "name … is in use by share 'abc123'". That
@@ -1021,17 +1120,17 @@ async function relay(sub) {
     return
   }
   if (sub === 'off') {
-    if (process.platform === 'darwin') for (const label of Object.values(AGENTS)) stopAgent(label)
+    for (const label of Object.values(AGENTS)) stopAgent(label)
     fs.rmSync(OWN_RELAY, { force: true })
     console.log('Your own relay is off. To go back to ntfy.sh, pair again: on the watch, Settings, Unpair; then open Hand-Off and run handoff pair CODE')
     return
   }
   if (sub !== 'setup') { console.error('Usage: handoff relay [setup|status|off]'); process.exit(1) }
 
-  if (process.platform !== 'darwin') { console.error('handoff relay setup is for macOS. Elsewhere, run `handoff relay` and put port 8795 on the internet over https yourself.'); process.exit(1) }
   const z = zrok()
   if (!z) {
-    console.error('zrok isn\'t installed. It gives your relay a fixed web address, for free. Install it with:\n  brew install zrok\nthen run handoff relay setup again.')
+    console.error('zrok isn\'t installed. It gives your relay a fixed web address, for free. Install it with:\n  ' +
+      (MAC ? 'brew install zrok' : 'see https://docs.zrok.io/docs/guides/install/') + '\nthen run handoff relay setup again.')
     process.exit(1)
   }
   try { execFileSync(z, ['overview'], { stdio: 'ignore' }) } catch {
@@ -1059,7 +1158,7 @@ async function relay(sub) {
   fs.writeFileSync(log, '')
   // A minute between tries: zrok answers quick retries with 429 ("the zrok service is busy") and keeps refusing.
   startAgent(AGENTS.share, [process.execPath, fileURLToPath(import.meta.url), 'relay', 'share'], log, 60)
-  console.log('Started your relay on this Mac (it starts again at login). Putting it on the internet with zrok…')
+  console.log('Started your relay on this computer (it starts again at login). Putting it on the internet with zrok…')
 
   // zrok prints the share's address once it's up ("access your zrok share at … handoff-….shares.zrok.io").
   let url
@@ -1198,8 +1297,15 @@ function extrasCommand(sub, name, ...args) {
     whisper() { // set up on its own anyway (ensureWhisper); this does it now, in front
       saveExtras({ whisper: undefined })
       if (whisperReady()) { console.log('Transcription is set up (whisper-cpp and its model).'); return }
-      if (!whisperCli() && !brewPath()) { console.error('Install Homebrew first (brew.sh), then run this again.'); process.exit(1) }
-      execFileSync('/bin/sh', ['-c', whisperScript()], { stdio: 'inherit' })
+      if (!MAC) {
+        if (!whisperCli() || !which('ffmpeg')) { console.error(WHISPER_HOW); process.exit(1) }
+        fs.mkdirSync(WHISPER_DIR, { recursive: true, mode: 0o700 })
+        console.log('Downloading the speech model (466 MB)…')
+        execFileSync(process.execPath, ['-e', MODEL_DOWNLOAD, WHISPER_URL, path.join(WHISPER_DIR, WHISPER_MODEL)], { stdio: 'inherit' })
+      } else {
+        if (!whisperCli() && !brewPath()) { console.error('Install Homebrew first (brew.sh), then run this again.'); process.exit(1) }
+        execFileSync('/bin/sh', ['-c', whisperScript()], { stdio: 'inherit' })
+      }
       console.log('Transcription is set up: sounds you record on the watch reach Claude as text too.')
     },
     deskhand() {
@@ -1290,7 +1396,7 @@ function extrasCommand(sub, name, ...args) {
     whisper() {
       fs.rmSync(WHISPER_DIR, { recursive: true, force: true })
       saveExtras({ whisper: false }) // so it isn't set up again on its own
-      console.log('Removed the speech model, so recordings aren\'t transcribed. whisper-cpp itself stays (brew uninstall whisper-cpp).')
+      console.log(`Removed the speech model, so recordings aren't transcribed. whisper-cpp itself stays${MAC ? ' (brew uninstall whisper-cpp)' : ''}.`)
     },
     screen() { screenControl('off') },
     deskhand() {

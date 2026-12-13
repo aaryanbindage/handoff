@@ -458,7 +458,10 @@ function stopped(v) {
 // `handoff host` chat is opened by the host.) Its tab is the one on our terminal, found up the
 // process tree: the controlling terminal of `handoff start`.
 async function opened(v) {
-  if (v.open !== NAME || !(Date.now() - Date.parse(v.ts) < 5 * 60_000) || process.platform !== 'darwin') return
+  if (v.open !== NAME || !(Date.now() - Date.parse(v.ts) < 5 * 60_000)) return
+  if (process.platform === 'win32') return openedWindows()
+  if (process.platform === 'linux') return openedLinux()
+  if (process.platform !== 'darwin') return
   const { execFileSync } = await import('node:child_process')
   let tty = process.env.CLAUDE_WATCH_NOTES_TTY || null // tests
   for (let pid = process.pid, i = 0; pid > 1 && i < 20 && !tty; i++) {
@@ -503,6 +506,45 @@ if application "iTerm2" is running then
 end if
 return ""`
   try { log('watch: open', execFileSync(process.env.CLAUDE_WATCH_NOTES_OSASCRIPT || 'osascript', ['-e', script], { encoding: 'utf8', timeout: 10_000 }).trim() || `(no window on ${tty})`) } catch (e) { log('watch: open failed', e.message) }
+}
+
+// Windows: the first process up our tree that owns a window (the console, or Windows Terminal), brought
+// to the front. Windows only lets a background process do that after a key event, hence the Alt tap.
+async function openedWindows() {
+  const { execFileSync } = await import('node:child_process')
+  const ps = `$p = ${process.pid}
+Add-Type -Name W -Namespace Handoff -MemberDefinition '
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);'
+for ($i = 0; $i -lt 20 -and $p; $i++) {
+  $proc = Get-Process -Id $p -ErrorAction SilentlyContinue
+  if ($proc -and $proc.MainWindowHandle -ne 0) {
+    $h = $proc.MainWindowHandle
+    if ([Handoff.W]::IsIconic($h)) { [void][Handoff.W]::ShowWindow($h, 9) }
+    [Handoff.W]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [Handoff.W]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    [void][Handoff.W]::SetForegroundWindow($h); $proc.ProcessName; exit
+  }
+  $p = (Get-CimInstance Win32_Process -Filter "ProcessId=$p").ParentProcessId
+}`
+  try { log('watch: open', execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', timeout: 20_000, windowsHide: true }).trim() || '(no window found)') }
+  catch (e) { log('watch: open failed', e.message) }
+}
+
+// Linux (X11, with xdotool installed): the window of the first process up our tree that has one, usually
+// the terminal emulator, activated. Wayland doesn't let one program raise another's window, so there it's logged.
+async function openedLinux() {
+  const { execFileSync } = await import('node:child_process')
+  if (!process.env.DISPLAY || !which('xdotool')) return log('watch: open needs X11 and xdotool')
+  for (let pid = process.pid, i = 0; pid > 1 && i < 20; i++) {
+    try {
+      const win = execFileSync('xdotool', ['search', '--pid', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim().split('\n').pop()
+      if (win) { execFileSync('xdotool', ['windowactivate', win], { stdio: 'ignore' }); return log('watch: open', `window ${win}`) }
+    } catch {}
+    try { pid = Number(fs.readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ')[1]) } catch { break }
+  }
+  log('watch: open, but no window found')
 }
 
 // watch_ask: posts the question with the permission prompts on "<topic>-p" and waits for the tap
