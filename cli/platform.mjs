@@ -55,6 +55,13 @@ function inhibitWorks() {
   } catch { return (inhibitOk = false) }
 }
 
+// How keepAwake will do it here, for `handoff doctor`: a description, or null if it can't.
+export function stayAwakeMethod() {
+  if (MAC) return which('caffeinate') ? 'caffeinate' : null
+  if (WINDOWS) return which('powershell.exe') || which('powershell') ? 'the Windows power settings API' : null
+  return inhibitWorks() ? 'systemd-inhibit' : null
+}
+
 // Keeps the computer from going to sleep on its own while `pid` runs (the lid closing is LidWake's job).
 // macOS: caffeinate -i. Linux: systemd-inhibit, where there is one. Windows: SetThreadExecutionState,
 // held by a hidden PowerShell that waits for `pid`. Returns [file, ...args] to run `argv` that way, or argv.

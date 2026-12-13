@@ -112,3 +112,41 @@ test('transcription setup off macOS says what to install when whisper-cli or ffm
   assert.match(r.stderr, /whisper-cli/)
   assert.match(r.stderr, WINDOWS ? /winget install ffmpeg/ : /package manager/)
 })
+
+test('logs past their size limit are moved to .1 (one old copy kept)', async () => {
+  process.env.CLAUDE_WATCH_NOTES_LOG_MAX = '100'
+  const { appendLog } = await import('../server/relay.mjs')
+  const f = path.join(tmp(), 'chat.log')
+  for (let i = 0; i < 30; i++) appendLog(f, `line ${i} ........\n`)
+  assert.ok(fs.statSync(f).size <= 100 + 20)
+  assert.ok(fs.existsSync(`${f}.1`))
+  assert.ok(!fs.existsSync(`${f}.2`))
+  delete process.env.CLAUDE_WATCH_NOTES_LOG_MAX
+})
+
+test('handoff doctor says what is wrong and how to fix it, and exits 1', () => {
+  const home = tmp()
+  const r = spawnSync(process.execPath, [CLI, 'doctor'], {
+    encoding: 'utf8', timeout: 90_000,
+    env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_WATCH_NOTES_DIR: path.join(home, '.claude-watch-notes'), CLAUDE_WATCH_NOTES_CLAUDE: path.join(home, 'no-such-claude.mjs') },
+  })
+  assert.equal(r.status, 1, r.stdout + r.stderr)
+  assert.match(r.stdout, /✓ Node\.js/)
+  assert.match(r.stdout, /✗ Paired with a watch: not paired yet\n\s+fix: .*handoff pair/)
+  assert.match(r.stdout, /✗ Claude Code/)
+  assert.match(r.stdout, /things to fix/)
+})
+
+test('keepRunning: a stray error or rejection is logged and the process carries on', () => {
+  const relay = new URL('../server/relay.mjs', import.meta.url).href
+  const script = `import { keepRunning } from ${JSON.stringify(relay)}
+keepRunning((...a) => console.error(...a))
+setTimeout(() => { throw new Error('boom') }, 10)
+setTimeout(() => Promise.reject(new Error('nope')), 20)
+setTimeout(() => console.log('still here'), 100)`
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, CLAUDE_WATCH_NOTES_DIR: tmp() } })
+  assert.equal(r.status, 0, r.stderr)
+  assert.match(r.stdout, /still here/)
+  assert.match(r.stderr, /unexpected error \(carrying on\):.*boom/s)
+  assert.match(r.stderr, /unexpected rejection \(carrying on\):.*nope/s)
+})

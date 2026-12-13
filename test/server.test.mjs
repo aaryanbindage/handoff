@@ -470,6 +470,56 @@ describe('approvals from the watch (permission relay)', () => {
     await s.stop()
   })
 
+  test('a summary the relay can\'t take right now waits in the outbox and reaches the watch later, once', async () => {
+    const dir = tmpDir(); const cfg = pairDir(dir)
+    const s = startServer(dir, { env: { CLAUDE_WATCH_NOTES_SWEEP_MS: '200' } })
+    await s.ready
+    await connected(cfg.topic)
+    const n = note('build it')
+    await post(cfg.topicURL, seal(n, cfg.key))
+    await s.waitFor(pushFor(n.id))
+    // The relay goes away (the pairing now points at a port nothing listens on).
+    const good = fs.readFileSync(path.join(dir, 'config.json'), 'utf8')
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ ...JSON.parse(good), topicURL: `http://127.0.0.1:9/${cfg.topic}` }))
+    const r = await s.request('tools/call', { name: 'watch_note_done', arguments: { note_id: n.id, summary: 'built it' } })
+    assert.match(r.result.content[0].text, /not sent yet.*keeps it/)
+    assert.equal(fs.readdirSync(path.join(dir, 'outbox')).filter(f => f.endsWith('.json')).length, 1)
+    fs.writeFileSync(path.join(dir, 'config.json'), good) // it's back
+    const end = Date.now() + 8000
+    let got = []
+    while (Date.now() < end && !(got = mock.messages(`${cfg.topic}-s`).map(ev => openBox(ev.message, cfg.key)).filter(m => m.note === n.id)).length) await sleep(100)
+    assert.equal(got.length, 1)
+    assert.equal(got[0].a, 'built it')
+    await sleep(800)
+    assert.equal(mock.messages(`${cfg.topic}-s`).map(ev => openBox(ev.message, cfg.key)).filter(m => m.note === n.id).length, 1) // sent once
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'outbox')).filter(f => !f.startsWith('.')), [])
+    await s.stop()
+  })
+
+  test('claim leases: a note held by a live process that never renews (a reused PID) is rescued; our own claims stay ours', async () => {
+    const dir = tmpDir(); const cfg = pairDir(dir)
+    const env = { CLAUDE_WATCH_NOTES_SWEEP_MS: '200', CLAUDE_WATCH_NOTES_LEASE_MS: '1500' }
+    const s = startServer(dir, { env })
+    await s.ready
+    await connected(cfg.topic)
+    const mine = note('long job')
+    await post(cfg.topicURL, seal(mine, cfg.key))
+    await s.waitFor(pushFor(mine.id))
+    // Another note, claimed by a "chat" whose PID is now some other live program: this test runner.
+    const stuck = note('stuck')
+    fs.mkdirSync(path.join(dir, 'notes'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'notes', `${stuck.id}.json`), JSON.stringify({ id: stuck.id, text: 'stuck', at: new Date().toISOString(), status: 'sent' }))
+    const claim = path.join(dir, 'notes', `${stuck.id}.claim`)
+    fs.writeFileSync(claim, `${process.pid} channel`)
+    const old = (Date.now() - 60_000) / 1000
+    fs.utimesSync(claim, old, old)
+    const rescued = await s.waitFor(m => m.params?.meta?.note_id === stuck.id, 8000, 'rescue')
+    assert.match(rescued.params.content, /closed before finishing it/)
+    await sleep(2500) // longer than the lease: our own note was renewed, so it isn't rescued from ourselves
+    assert.equal(s.pushes().filter(pushFor(mine.id)).length, 1)
+    await s.stop()
+  })
+
   test('Stop on the watch tells this chat to wrap up the note it is working on', async () => {
     const dir = tmpDir(); const cfg = pairDir(dir)
     const s = startServer(dir, { env: { CLAUDE_WATCH_NOTES_NAME: 'website' } })

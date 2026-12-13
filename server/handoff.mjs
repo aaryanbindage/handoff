@@ -16,7 +16,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { computerName, which } from '../cli/platform.mjs'
-import { CONFIG, DIR, NOTES, RELAY, alive, ownRelay, currentClaim, events, noteFile, open, readConfig, RESCUED, housekeeping, mediaKind, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from './relay.mjs'
+import { CONFIG, DIR, NOTES, RELAY, claimLost, keepRunning, flushOutbox, queueBack, ownRelay, currentClaim, events, noteFile, open, readConfig, RESCUED, housekeeping, mediaKind, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from './relay.mjs'
 
 const CURSOR = path.join(DIR, 'cursor')
 
@@ -77,7 +77,7 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--nearby') {
         const own = p.moves === true ? await reachable(ownRelay()) : null
         const topicURL = own ? `${own}${p.topic.slice(RELAY.length)}` : p.topic
         fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
-        fs.writeFileSync(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), { mode: 0o600 })
+        writeAtomic(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), 0o600)
         res.writeHead(200, { 'content-type': 'text/plain' }).end(seal(own ? { ack: p.n, relay: own } : { ack: p.n }, key))
         console.log(`  Paired${own ? `, through your own relay (${own})` : ''}. Running Claude Code sessions pick this up automatically.\n\n  Next: handoff start\n`)
         setTimeout(() => process.exit(0), 500)
@@ -206,7 +206,7 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--lobby') {
               const topicURL = own ? `${own}${p.topic.slice(RELAY.length)}` : p.topic
               if (!await send({ ack: picked.id, box: seal(own ? { ack: p.n, relay: own } : { ack: p.n }, picked.key) })) { say("  Couldn't answer the watch. Try again."); continue }
               fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
-              fs.writeFileSync(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), { mode: 0o600 })
+              writeAtomic(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), 0o600)
               say(`  Paired${own ? `, through your own relay (${own})` : ''}. Running Claude Code sessions pick this up automatically.\n\n  Next: handoff start\n`)
               return done(0)
             }
@@ -260,7 +260,7 @@ if (process.argv[2] === 'pair') {
         process.exit(1)
       }
       fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
-      fs.writeFileSync(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), { mode: 0o600 })
+      writeAtomic(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), 0o600)
       console.log(`  Paired${own ? `, through your own relay (${own})` : ''}. Running Claude Code sessions pick this up automatically.\n\n  Next: handoff start\n`)
       if (ownRelay() && !own) console.log(p.moves === true
         ? `  Your own relay (${ownRelay()}) didn't answer, so this pairing uses ntfy.sh. Check it with: handoff relay status\n`
@@ -371,10 +371,17 @@ function sendDone(summary, suggestion, noteId) {
   const msg = a => ({ a, ...(suggestion && { s: suggestion }), note: noteId, chat: NAME, ts: new Date().toISOString() })
   let a = summary
   while (a && Buffer.byteLength(JSON.stringify(msg(a))) > BACK_JSON_MAX) a = a.slice(0, Math.floor(a.length * 0.9)).trimEnd() + '…'
-  return postBack('s', msg(a))
+  return deliver('s', msg(a))
 }
 // Screenshots go on "<topic>-i". At this size the relay keeps each as an attachment (about 3 hours).
-const sendImage = (img, noteId) => postBack('i', { i: img.toString('base64'), note: noteId, chat: NAME, ts: new Date().toISOString() }, 60_000)
+const sendImage = (img, noteId) => deliver('i', { i: img.toString('base64'), note: noteId, chat: NAME, ts: new Date().toISOString() }, 60_000)
+// Sends it now, or if the relay can't be reached, keeps it in the outbox for the next sweep (in any Handoff
+// process) to send. 'sent', 'queued', or false if it couldn't even be queued.
+async function deliver(suffix, obj, timeout) {
+  if (await postBack(suffix, obj, timeout)) return 'sent'
+  try { queueBack(suffix, obj); log('queued for the watch', suffix, obj.note ?? ''); return 'queued' } catch { return false }
+}
+const sendQueued = (suffix, obj) => postBack(suffix, obj, suffix === 'i' ? 60_000 : 20_000)
 
 // Claude makes the screenshot (this server runs nothing); we only check it's a small PNG, JPEG, or a
 // clip: an MP4 (or .mov) or a GIF. A clip may be any size for watches that say so (note.anySize,
@@ -624,6 +631,7 @@ async function quit() {
 
 async function callTool(name, args = {}) {
   if (name === 'watch_inbox') {
+    flushOutbox(sendQueued).catch(() => {}) // /loop sessions don't sweep: send what's waiting for the watch now
     const pending = allNotes().filter(n => n.status !== 'done')
     return pending.length
       ? pending.map(n => `note_id=${n.id} at=${n.at}${n.to ? ` to=${n.to}` : ''}\n${n.text}`).join('\n\n---\n\n')
@@ -643,11 +651,12 @@ async function callTool(name, args = {}) {
     if (n.source === 'email') return `Marked ${n.id} done. \`handoff mail\` will email the summary back.`
     const said = [`Marked ${n.id} done.`]
     const summary = String(args.summary ?? '').trim()
-    if (summary || suggestion) said.push(await sendDone(summary, suggestion, n.id)
-      ? `${summary ? (suggestion ? 'Summary and suggestion' : 'Summary') : 'Suggestion'} sent to the watch.` : "The summary couldn't be sent to the watch (relay unreachable).")
+    const how = r => r === 'sent' ? 'sent to the watch.' : r === 'queued'
+      ? 'not sent yet: the relay is unreachable right now. Handoff keeps it and sends it as soon as it can (no need to retry).'
+      : "couldn't be sent to the watch (relay unreachable)."
+    if (summary || suggestion) said.push(`${summary ? (suggestion ? 'Summary and suggestion' : 'Summary') : 'Suggestion'} ${how(await sendDone(summary, suggestion, n.id))}`)
     if (args.image && n.shots === false) said.push('Screenshots are off on the watch, so the image wasn\'t sent.')
-    if (image) said.push(await sendImage(image, n.id)
-      ? 'Screenshot sent to the watch.' : "The screenshot couldn't be sent to the watch (relay unreachable).")
+    if (image) said.push(`Screenshot ${how(await sendImage(image, n.id))}`)
     return said.join(' ')
   }
   if (name === 'watch_ask') return ask(args)
@@ -695,6 +704,7 @@ process.stdin.on('data', chunk => {
   }
 })
 process.stdin.on('end', quit)
+keepRunning(log)
 process.on('SIGTERM', quit)
 process.on('SIGINT', quit)
 
@@ -711,11 +721,12 @@ function sweep() {
   runDueSchedules()
   sendRecapIfDue(r => postBack('s', { ...r, ts: new Date().toISOString() }))
   housekeeping()
+  flushOutbox(sendQueued).then(k => k && log('sent', k, 'queued message(s) to the watch'))
   for (const n of allNotes()) {
     if (n.status === 'done') continue
     const c = currentClaim(n.id)
     if (!c) claimAndPush(n)
-    else if (!alive(c.pid)) log(reclaim(n, claimAndPush, forMe), n.id, 'from session', c.pid) // its process died before finishing it
+    else if (claimLost(c)) log(reclaim(n, claimAndPush, forMe), n.id, 'from session', c.pid) // its process died (or its lease ran out) before finishing it
     else if (!c.channel && c.age > LEGACY_GRACE_MS) {
       log('rescuing', n.id, 'from session', c.pid)
       claimAndPush(n, c.gen + 1)
@@ -765,7 +776,7 @@ async function subscribe() {
       for await (const ev of events(`${cfg.topicURL}/json?since=${encodeURIComponent(since)}`, current.signal)) {
         delay = 1000
         await receive(ev, key)
-        if (ev.event === 'message') fs.writeFileSync(CURSOR, `${cfg.topicURL} ${ev.id}`)
+        if (ev.event === 'message') writeAtomic(CURSOR, `${cfg.topicURL} ${ev.id}`)
       }
     } catch (e) {
       if (current.signal.aborted) { log('pairing changed, reconnecting'); delay = 500; continue }

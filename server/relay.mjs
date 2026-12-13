@@ -74,9 +74,9 @@ async function* lines(body, kick) {
 export const NOTES = path.join(DIR, 'notes')
 export const noteFile = id => path.join(NOTES, `${id.replace(/[^\w-]/g, '')}.json`)
 
-export const writeAtomic = (f, data) => {
+export const writeAtomic = (f, data, mode) => {
   const tmp = `${f}.${process.pid}.tmp`
-  fs.writeFileSync(tmp, data)
+  fs.writeFileSync(tmp, data, mode === undefined ? undefined : { mode })
   // Windows won't replace a file that another process has open at that moment (EPERM, EACCES or EBUSY), which
   // happens when several Handoff processes read the same note: try again for up to a second.
   for (let i = 0; ; i++) {
@@ -114,7 +114,40 @@ export const alive = pid => { try { process.kill(pid, 0); return true } catch (e
 export const RESCUE_MS = 2 * 3_600_000
 const orphanClaim = n => {
   const c = n.status === 'done' ? null : currentClaim(n.id)
-  return c && !alive(c.pid) ? c : null
+  return c && claimLost(c) ? c : null
+}
+
+// ---------- claim leases ----------
+// "Its process died" used to mean only `!alive(pid)`. But a crashed chat's PID can be reused by an unrelated
+// program (quickly, on Windows), and then its note looked taken forever. So each Handoff process also renews
+// the claims it holds (touches them) on every sweep, and a claim not renewed for LEASE_MS is lost too.
+// Sleep is the catch: after the computer wakes, every claim looks old until its owner's next sweep. So a claim
+// only counts as expired if *this* process has itself been running without a gap for LEASE_MS: on the same
+// computer, a live owner had that long to renew it.
+const LEASE_MS = () => Number(process.env.CLAUDE_WATCH_NOTES_LEASE_MS) || 10 * 60_000
+const GAP_MS = 90_000 // sweeps run every 30s; a longer gap means the computer slept (or this process was stopped)
+let lastTick = Date.now(), awakeSince = Date.now()
+function tick(now = Date.now()) {
+  if (now - lastTick > Math.max(GAP_MS, LEASE_MS() / 4)) awakeSince = now
+  lastTick = now
+}
+export const claimLost = c => !alive(c.pid) || (c.age > LEASE_MS() && Date.now() - awakeSince > LEASE_MS())
+export function renewClaims() {
+  let files = []
+  try { files = fs.readdirSync(NOTES).filter(f => /\.claim(\.\d+)?$/.test(f)) } catch { return }
+  const now = new Date()
+  for (const f of files) {
+    const file = path.join(NOTES, f)
+    try {
+      if (Number(fs.readFileSync(file, 'utf8').split(' ')[0]) !== process.pid) continue
+      // Only the newest generation counts, and only while the note isn't done.
+      const id = f.replace(/\.claim(\.\d+)?$/, '')
+      const c = currentClaim(id)
+      if (c?.pid !== process.pid) continue
+      const n = JSON.parse(fs.readFileSync(noteFile(id), 'utf8'))
+      if (n.status !== 'done') fs.utimesSync(file, now, now)
+    } catch {}
+  }
 }
 // For a note whose claim's process died: hands a recent one to take(note, gen) flagged as rescued,
 // or closes an old one (if mine(n)). Returns 'rescued', 'expired', or null (not orphaned).
@@ -271,9 +304,61 @@ async function retryAll(key) {
 
 // The chores both kinds of sweep (a chat's and handoff host's) do every time.
 export function housekeeping() {
+  tick()
+  renewClaims()
   const cfg = readConfig()
   if (cfg) retryDownloads(Buffer.from(cfg.key, 'base64'))
   pruneFiles()
+}
+
+// ---------- outbox ----------
+// What goes back to the watch (a summary, a screenshot) used to be lost if the relay was unreachable at that
+// moment. Now it waits in OUTBOX and every sweep, in any Handoff process, tries again, oldest first, for up to
+// 12 hours (the relay keeps messages that long anyway). A lock file (O_EXCL) stops two processes sending the
+// same one; a lock older than 2 minutes was left by a process that died mid-send.
+export const OUTBOX = path.join(DIR, 'outbox')
+const OUTBOX_KEEP_MS = 12 * 3_600_000
+export function queueBack(suffix, obj) {
+  fs.mkdirSync(OUTBOX, { recursive: true, mode: 0o700 })
+  const f = path.join(OUTBOX, `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.json`)
+  writeAtomic(f, JSON.stringify({ suffix, obj, at: Date.now() }), 0o600)
+  return f
+}
+let flushing = null
+// send(suffix, obj) resolves true once the relay has it.
+export const flushOutbox = send => (flushing ??= flushAll(send).finally(() => { flushing = null }))
+async function flushAll(send) {
+  let names = []
+  try { names = fs.readdirSync(OUTBOX).filter(f => f.endsWith('.json')).sort() } catch { return 0 }
+  let sent = 0
+  for (const name of names) {
+    const f = path.join(OUTBOX, name), lock = `${f}.lock`
+    try {
+      try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx' }) } catch {
+        if (Date.now() - fs.statSync(lock).mtimeMs < 120_000) continue // someone else is sending it
+        fs.writeFileSync(lock, String(process.pid))
+      }
+      let item = null
+      try { item = JSON.parse(fs.readFileSync(f, 'utf8')) } catch {}
+      if (!item || Date.now() - item.at > OUTBOX_KEEP_MS) fs.rmSync(f, { force: true })
+      else if (await send(item.suffix, item.obj)) { fs.rmSync(f, { force: true }); sent++ }
+      else { fs.rmSync(lock, { force: true }); break } // still unreachable: the rest wait too, in order
+      fs.rmSync(lock, { force: true })
+    } catch { try { fs.rmSync(lock, { force: true }) } catch {} }
+  }
+  return sent
+}
+export const outboxCount = () => { try { return fs.readdirSync(OUTBOX).filter(f => f.endsWith('.json')).length } catch { return 0 } }
+
+// ---------- logs ----------
+// Logs that grow without end (a host running for months) are moved to NAME.1 past 5 MB; one old copy is kept.
+const LOG_MAX = () => Number(process.env.CLAUDE_WATCH_NOTES_LOG_MAX) || 5 * 1024 * 1024
+export function rotateLog(file) {
+  try { if (fs.statSync(file).size > LOG_MAX()) fs.renameSync(file, `${file}.1`) } catch {}
+}
+export function appendLog(file, text) {
+  rotateLog(file)
+  fs.appendFileSync(file, text)
 }
 
 export const FILES = path.join(DIR, 'files')
@@ -418,4 +503,21 @@ export function runDueSchedules(now = new Date()) {
     try { fs.writeFileSync(noteFile(note.id), JSON.stringify(note, null, 2), { flag: 'wx' }); made.push(note) } catch {} // made already
   }
   return made
+}
+
+// ---------- staying up ----------
+// A chat's Handoff server and `handoff host` run for hours. One unexpected error in a background chore (a file
+// another program has locked, a full disk, a relay answering nonsense) used to end the process, and with it the
+// chat's connection to the watch. Now it's logged and the process carries on; the next sweep tries again.
+// Errors repeating in a tight loop (over 50 a minute) still end it, so a real fault isn't hidden forever.
+export function keepRunning(log) {
+  let recent = []
+  const handler = kind => e => {
+    const now = Date.now()
+    recent = recent.filter(t => now - t < 60_000).concat(now)
+    log(`unexpected ${kind} (carrying on):`, e?.stack || String(e))
+    if (recent.length > 50) { log('too many errors in a minute; stopping'); process.exit(1) }
+  }
+  process.on('uncaughtException', handler('error'))
+  process.on('unhandledRejection', handler('rejection'))
 }
