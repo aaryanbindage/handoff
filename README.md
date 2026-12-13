@@ -70,6 +70,24 @@ When Claude reaches a choice only you can make, it can **ask you** on the watch:
 
 When you get home, the work is done. Claude calls `watch_note_done` with a summary for each note; the summaries are in `~/.claude-watch-notes/notes/`. Notes that arrive while no session is running are handed to the next session that starts, exactly once even with several sessions open.
 
+## Linux and Windows
+
+The watch app is the same, and the `handoff` command runs on Linux and Windows too (Node.js 20 or newer, and
+[Claude Code](https://code.claude.com/docs/en/setup)). Install, pair, `handoff start`, `handoff host` and
+`/loop 5m /handoff:inbox` work as above. What's different:
+
+- **Staying awake:** while a chat runs, Handoff keeps the computer from sleeping on its own (`systemd-inhibit` on
+  Linux, where it's allowed; the Windows power settings API on Windows). Closing a laptop's lid still sleeps it.
+  On a Windows laptop, [LidWake](https://github.com/aaryanbindage/Lidwake#windows) keeps it working with the lid closed.
+- **Windows:** `claude` can be the native `claude.exe` or npm's `claude.cmd`; Handoff finds either.
+- **Terminal windows** for `handoff host` chats (the live log, and **Open on computer**) open in your desktop's
+  terminal on Linux and a console window on Windows. On a Linux machine with no desktop, Handoff prints the
+  command to run instead.
+- **Save to Photos** puts the picture in `~/Pictures/Handoff` (on Windows, your Pictures folder).
+- **macOS only:** email (`handoff mail`, which uses the Mail app), the [Mac extras](#mac-extras), `handoff relay setup`
+  (elsewhere, run `handoff relay` and put port 8795 on the internet over https yourself), setting up transcription
+  of recordings, and **Open on computer** for `handoff start` chats (it brings a Terminal window to the front).
+
 ## Mac extras
 
 Optional, off unless you install them: let the chats Handoff opens use your Mac's screen while you're
