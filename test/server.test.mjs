@@ -1505,6 +1505,58 @@ describe('pair --nearby (experimental: no code, on the same network)', () => {
 })
 
 describe('screen-control extra (extras/screen)', { skip: WIN && 'macOS only' }, () => {
+  test('screenshots come from one screenctl shot: the JPEG as is, clicks scaled to points; locked/asleep say why; an old screenctl falls back', async () => {
+    const dir = tmpDir()
+    const ctl = path.join(dir, 'screenctl'), calls = path.join(dir, 'calls'), mode = path.join(dir, 'mode')
+    // Stands in for screenctl: `shot` answers per the mode file (a 2880x1800-point display, shown 1440 wide).
+    fs.writeFileSync(ctl, `#!/bin/sh
+echo "$@" >> '${calls}'
+[ "$1" = locked ] && exit 1
+if [ "$1" = shot ]; then
+  case "$(cat '${mode}')" in
+    ok) printf 'ok 1440 900 2880 1800\\n'; printf 'JPEGBYTES\\377\\330'; exit 0;;
+    locked) echo screen:locked; exit 0;;
+    asleep) echo display:asleep; exit 0;;
+    old) echo 'usage: screenctl check|wake|size|move' >&2; exit 1;;
+  esac
+fi
+exit 0
+`, { mode: 0o755 })
+    fs.mkdirSync(path.join(dir, 'notes'))
+    fs.writeFileSync(path.join(dir, 'notes', 'n.json'), JSON.stringify({ id: 'n', text: 'x' }))
+    const start = () => {
+      const srv = spawn(process.execPath, [fileURLToPath(new URL('../extras/screen/server.mjs', import.meta.url))], { env: { ...process.env, HANDOFF_SCREENCTL: ctl, CLAUDE_WATCH_NOTES_DIR: dir, HANDOFF_NOTE: 'n' } })
+      spawned.add(srv)
+      let buf = '', n = 0
+      const waiting = new Map()
+      srv.stdout.on('data', d => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); waiting.get(m.id)?.(m) } })
+      const ask = (method, params) => new Promise(r => { const id = ++n; waiting.set(id, r); srv.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
+      return { srv, ask, shot: () => ask('tools/call', { name: 'screen_screenshot', arguments: {} }) }
+    }
+    const a = start()
+    fs.writeFileSync(mode, 'ok')
+    const r = await a.shot()
+    assert.equal(r.result.content[0].type, 'image')
+    assert.equal(r.result.content[0].mimeType, 'image/jpeg')
+    assert.deepEqual(Buffer.from(r.result.content[0].data, 'base64'), Buffer.from('JPEGBYTES\xff\xd8', 'latin1')) // bytes untouched
+    assert.equal(r.result.content[1].text, '1440×900')
+    await a.ask('tools/call', { name: 'screen_click', arguments: { x: 720, y: 450 } })
+    assert.match(fs.readFileSync(calls, 'utf8'), /^click 1440 900/m) // pixels of the 1440-wide shot -> points of the 2880-wide display
+    assert.equal(fs.readFileSync(calls, 'utf8').split('\n').filter(l => /^(wake|size)/.test(l)).length, 0) // one process per screenshot
+    fs.writeFileSync(mode, 'locked')
+    assert.match((await a.shot()).result.content[0].text, /The Mac is locked/)
+    fs.writeFileSync(mode, 'asleep')
+    assert.match((await a.shot()).result.content[0].text, /display is off/)
+    a.srv.kill()
+    // A screenctl compiled before `shot` existed: the old way (wake, size, then screencapture) is used instead.
+    fs.writeFileSync(calls, '')
+    fs.writeFileSync(mode, 'old')
+    const b = start()
+    await b.shot() // screencapture may not be allowed here; what matters is that it fell back
+    assert.deepEqual(fs.readFileSync(calls, 'utf8').trim().split('\n').filter(l => l !== 'locked').slice(0, 3), ['shot 1440 0.7', 'wake', 'size'])
+    b.srv.kill()
+  })
+
   test('lists its tools and asks for a screenshot before a click', async () => {
     const dir = tmpDir()
     const ctl = path.join(dir, 'screenctl'), calls = path.join(dir, 'calls')

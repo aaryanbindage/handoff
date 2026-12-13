@@ -5,6 +5,8 @@
 //   screenctl locked                     exits 0 when the screen is locked (or no one is logged in at it)
 //   screenctl wake                       wakes a sleeping display; prints display:awake|asleep and screen:locked|unlocked
 //   screenctl size                       the main display's size in points
+//   screenctl shot [MAXWIDTH] [QUALITY]  wake + capture + shrink + JPEG in one go: one line "ok W H POINTSW POINTSH",
+//                                        then the JPEG's bytes; or one line like "display:asleep" and nothing else
 //   screenctl move X Y
 //   screenctl click X Y [left|right] [N] N clicks (2 = double click)
 //   screenctl drag X1 Y1 X2 Y2
@@ -15,7 +17,10 @@
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ImageIO
 import IOKit.pwr_mgt
+import ScreenCaptureKit
+import UniformTypeIdentifiers
 
 let args = CommandLine.arguments
 func fail(_ s: String) -> Never { FileHandle.standardError.write(Data((s + "\n").utf8)); exit(1) }
@@ -51,6 +56,60 @@ let modifiers: [String: CGEventFlags] = [
     "alt": .maskAlternate, "option": .maskAlternate, "opt": .maskAlternate, "fn": .maskSecondaryFn,
 ]
 
+// A dark display captures as black: say the user is active, and wait up to 2s for it to light up.
+func wakeDisplay() -> Bool {
+    var id = IOPMAssertionID(0)
+    IOPMAssertionDeclareUserActivity("Handoff screen control" as CFString, kIOPMUserActiveLocal, &id)
+    for _ in 0..<20 where CGDisplayIsAsleep(CGMainDisplayID()) != 0 { usleep(100_000) }
+    return CGDisplayIsAsleep(CGMainDisplayID()) == 0
+}
+func screenLocked() -> Bool { (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true }
+
+// The screenshot without the round trip through files. ScreenCaptureKit captures the display already at the
+// size Claude gets (the system scales it as it captures), and it's encoded as JPEG in memory and written to
+// stdout. screencapture + sips encoded a multi-megabyte Retina PNG, wrote it, read it back, decoded it and
+// resized it, in two more processes. macOS before 14 has no SCScreenshotManager: "shot:unsupported", and the
+// server falls back to that old way.
+func captureMain(width: Int, height: Int) -> CGImage? {
+    guard #available(macOS 14.0, *) else { return nil }
+    let done = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var image: CGImage?
+    nonisolated(unsafe) var problem: String?
+    Task {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first
+            else { problem = "no display"; done.signal(); return }
+            let config = SCStreamConfiguration()
+            config.width = width
+            config.height = height
+            config.showsCursor = false
+            config.captureResolution = .best
+            image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: display, excludingWindows: []), configuration: config)
+        } catch { problem = error.localizedDescription }
+        done.signal()
+    }
+    done.wait()
+    if let problem { fail("couldn't capture the screen (is Screen Recording allowed?): \(problem)") }
+    return image
+}
+
+func shot(maxWidth: Int, quality: Double) {
+    guard #available(macOS 14.0, *) else { print("shot:unsupported"); return }
+    guard wakeDisplay() else { print("display:asleep"); return }
+    if screenLocked() { print("screen:locked"); return }
+    let points = CGDisplayBounds(CGMainDisplayID()).size
+    let scale = min(1, Double(maxWidth) / Double(points.width))
+    let w = max(1, Int((Double(points.width) * scale).rounded())), h = max(1, Int((Double(points.height) * scale).rounded()))
+    guard let image = captureMain(width: w, height: h) else { fail("couldn't capture the screen") }
+    let data = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { fail("no JPEG encoder") }
+    CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else { fail("couldn't encode the screenshot") }
+    FileHandle.standardOutput.write(Data("ok \(w) \(h) \(Int(points.width)) \(Int(points.height))\n".utf8))
+    FileHandle.standardOutput.write(data as Data)
+}
+
 switch args.count > 1 ? args[1] : "" {
 case "check":
     print(AXIsProcessTrusted() ? "accessibility:yes" : "accessibility:no")
@@ -60,13 +119,11 @@ case "locked":
     exit(locked() ? 0 : 1)
 case "wake":
     // A dark display (screen saver, display sleep, lid closed) captures as black: say the user is active.
-    var id = IOPMAssertionID(0)
-    IOPMAssertionDeclareUserActivity("Handoff screen control" as CFString, kIOPMUserActiveLocal, &id)
-    for _ in 0..<20 where CGDisplayIsAsleep(CGMainDisplayID()) != 0 { usleep(100_000) }
-    print(CGDisplayIsAsleep(CGMainDisplayID()) != 0 ? "display:asleep" : "display:awake")
+    print(wakeDisplay() ? "display:awake" : "display:asleep")
     // A locked Mac captures as black too, and we never type the password.
-    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
-    print((session?["CGSSessionScreenIsLocked"] as? Bool) == true ? "screen:locked" : "screen:unlocked")
+    print(screenLocked() ? "screen:locked" : "screen:unlocked")
+case "shot":
+    shot(maxWidth: args.count > 2 ? Int(args[2]) ?? 1440 : 1440, quality: args.count > 3 ? Double(args[3]) ?? 0.7 : 0.7)
 case "size":
     let b = CGDisplayBounds(CGMainDisplayID())
     print(Int(b.width), Int(b.height))
@@ -121,5 +178,5 @@ case "key":
         e?.post(tap: .cghidEventTap)
     }
 default:
-    fail("usage: screenctl check|wake|size|move|click|drag|scroll|type|key …")
+    fail("usage: screenctl check|wake|size|shot|move|click|drag|scroll|type|key …")
 }

@@ -16,7 +16,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { computerName, which } from '../cli/platform.mjs'
-import { CONFIG, DIR, NOTES, RELAY, claimLost, keepRunning, flushOutbox, queueBack, ownRelay, currentClaim, events, noteFile, open, readConfig, RESCUED, housekeeping, mediaKind, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from './relay.mjs'
+import { CONFIG, DIR, NOTES, RELAY, claimLost, keepRunning, readNotes, flushOutbox, queueBack, ownRelay, currentClaim, events, noteFile, open, readConfig, RESCUED, housekeeping, mediaKind, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from './relay.mjs'
 
 const CURSOR = path.join(DIR, 'cursor')
 
@@ -343,9 +343,8 @@ const TOOLS = [
   },
 ]
 
-const allNotes = () => fs.readdirSync(NOTES).filter(f => f.endsWith('.json'))
-  .map(f => { try { return JSON.parse(fs.readFileSync(path.join(NOTES, f), 'utf8')) } catch { return null } })
-  .filter(Boolean).sort((a, b) => String(a.at).localeCompare(String(b.at)))
+// Cached in relay.mjs: a note's file is read again only when it changes (see readNotes).
+const allNotes = () => readNotes().sort((a, b) => String(a.at).localeCompare(String(b.at)))
 
 function push(note) {
   out({

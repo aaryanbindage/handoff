@@ -24,7 +24,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { MAC, WINDOWS, which, claudeCommand, stayAwakeMethod, findProcesses, keepAwake, openTerminalWindow } from './platform.mjs'
-import { CONFIG, DIR, NOTES, OWN_RELAY, alive, appendLog, keepRunning, claimLost, currentClaim, flushOutbox, outboxCount, rotateLog, ownRelay, events, noteFile, open, readConfig, RESCUED, housekeeping, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from '../server/relay.mjs'
+import { CONFIG, DIR, NOTES, OWN_RELAY, alive, appendLog, keepRunning, readNotes, claimLost, currentClaim, flushOutbox, outboxCount, rotateLog, ownRelay, events, noteFile, open, readConfig, RESCUED, housekeeping, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from '../server/relay.mjs'
 
 const SERVER = fileURLToPath(new URL('../server/handoff.mjs', import.meta.url))
 
@@ -636,11 +636,7 @@ function host(root) {
     // Summaries and screenshots a chat couldn't send when it finished (relay unreachable): see flushOutbox.
     flushOutbox((suffix, obj) => postSide(suffix, obj, suffix === 'i' ? 60_000 : 20_000).then(res => !!res?.ok))
       .then(k => k && console.log(`Sent ${k} queued message(s) to the watch.`)).catch(() => {})
-    let files = []
-    try { files = fs.readdirSync(NOTES).filter(f => f.endsWith('.json')) } catch {}
-    for (const f of files) {
-      let n
-      try { n = JSON.parse(fs.readFileSync(path.join(NOTES, f), 'utf8')) } catch { continue }
+    for (const n of readNotes()) { // cached: only changed notes are read again
       if (!chats[n.to]) continue
       if (n.status === 'new') take(n)
       else if (n.status === 'sent') reclaim(n, take) // taken by a process that died before finishing it

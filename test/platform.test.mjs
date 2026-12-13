@@ -150,3 +150,27 @@ setTimeout(() => console.log('still here'), 100)`
   assert.match(r.stderr, /unexpected error \(carrying on\):.*boom/s)
   assert.match(r.stderr, /unexpected rejection \(carrying on\):.*nope/s)
 })
+
+test('readNotes caches notes but sees changes and removals, and hands out copies', () => {
+  const dir = tmp()
+  const notes = path.join(dir, 'notes')
+  fs.mkdirSync(notes)
+  const script = `import fs from 'node:fs'
+const { readNotes } = await import(${JSON.stringify(new URL('../server/relay.mjs', import.meta.url).href)})
+const f = ${JSON.stringify(path.join(notes, 'A.json'))}, g = ${JSON.stringify(path.join(notes, 'B.json'))}
+const out = []
+fs.writeFileSync(f, JSON.stringify({ id: 'A', status: 'new' }))
+out.push(readNotes().map(n => n.status).join())
+readNotes()[0].status = 'mutated'                       // a caller changing its copy
+out.push(readNotes()[0].status)
+fs.writeFileSync(f, JSON.stringify({ id: 'A', status: 'sent' })) // a change to the file
+out.push(readNotes()[0].status)
+fs.writeFileSync(f, JSON.stringify({ id: 'A', status: 'done', summary: 'x' }))
+fs.writeFileSync(g, JSON.stringify({ id: 'B', status: 'new' }))
+out.push(readNotes().map(n => n.id + ':' + n.status).sort().join())
+fs.rmSync(g)
+out.push(readNotes().map(n => n.id).join())
+console.log(out.join('|'))`
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, CLAUDE_WATCH_NOTES_DIR: dir } })
+  assert.equal(r.stdout.trim(), 'new|new|sent|A:done,B:new|A', r.stderr)
+})

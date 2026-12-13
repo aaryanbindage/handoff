@@ -30,18 +30,43 @@ async function toPoints(x, y) {
   return [Math.round(x / scale), Math.round(y / scale)]
 }
 
+const ASLEEP = "The Mac's display is off and won't wake (the lid is probably closed, so there is no screen to see). " +
+  "Don't try another way to look at it. Tell the user: open the lid and unlock the Mac, then send the note again."
+const LOCKED = 'The Mac is locked (closing the lid locks it), so the screen is black and nothing can be seen or controlled. ' +
+  "Don't type a password or try another way in. Tell the user: unlock it (in person, or with Screen Sharing), then send the note again."
+
+// One process does it all: `screenctl shot` wakes the display, checks it isn't locked, captures it already at
+// the size Claude gets (ScreenCaptureKit scales it on the GPU) and hands back the JPEG on stdout. No files, no
+// PNG. It took four processes before (wake, size, screencapture writing a multi-megabyte Retina PNG, sips
+// reading it back to shrink it), about 300 ms of image work alone; this is a few ms. Before macOS 14, or with a
+// screenctl compiled before `shot` existed, it falls back to that old way.
+let legacy = false
 async function screenshot() {
+  if (!legacy) {
+    const out = await new Promise((resolve, reject) => execFile(CTL, ['shot', String(MAX_WIDTH), '0.7'],
+      { encoding: 'buffer', timeout: 30_000, maxBuffer: 64 * 1024 * 1024 },
+      (e, stdout, stderr) => e && !/usage:/.test(String(stderr)) ? reject(new Error(String(stderr || e.message).trim())) : resolve(e ? null : stdout)))
+    const nl = out ? out.indexOf(10) : -1
+    const head = nl >= 0 ? out.subarray(0, nl).toString() : ''
+    if (head.includes('screen:locked')) throw new Error(LOCKED)
+    if (head.includes('display:asleep')) throw new Error(ASLEEP)
+    const m = /^ok (\d+) (\d+) (\d+) (\d+)$/.exec(head)
+    if (m) {
+      const [width, height, pointsWide] = [m[1], m[2], m[3]].map(Number)
+      scale = width / pointsWide
+      return { data: out.subarray(nl + 1).toString('base64'), width, height }
+    }
+    legacy = true // "shot:unsupported" (macOS 13 and older), or an old screenctl that doesn't know `shot`
+  }
+  return legacyScreenshot()
+}
+
+async function legacyScreenshot() {
   // The display may be dark while the Mac is awake: wake it. With the lid closed it can't light up,
   // and a capture would only be black, so say so rather than hand back a black picture.
   const state = await ctl('wake')
-  if (state.includes('screen:locked')) {
-    throw new Error('The Mac is locked (closing the lid locks it), so the screen is black and nothing can be seen or controlled. ' +
-      "Don't type a password or try another way in. Tell the user: unlock it (in person, or with Screen Sharing), then send the note again.")
-  }
-  if (state.includes('display:asleep')) {
-    throw new Error("The Mac's display is off and won't wake (the lid is probably closed, so there is no screen to see). " +
-      "Don't try another way to look at it. Tell the user: open the lid and unlock the Mac, then send the note again.")
-  }
+  if (state.includes('screen:locked')) throw new Error(LOCKED)
+  if (state.includes('display:asleep')) throw new Error(ASLEEP)
   const { w, h } = await size()
   scale = Math.min(1, MAX_WIDTH / w)
   const width = Math.round(w * scale)

@@ -91,8 +91,36 @@ export const writeAtomic = (f, data, mode) => {
 // Each is created with O_EXCL, so exactly one process wins each generation.
 const claimFile = (id, gen) => noteFile(id).replace(/\.json$/, gen ? `.claim.${gen}` : '.claim')
 
+const held = new Set() // ids this process has claimed: the claims renewClaims keeps fresh
 export function tryClaim(id, gen = 0) {
-  try { fs.writeFileSync(claimFile(id, gen), `${process.pid} channel`, { flag: 'wx' }); return true } catch { return false }
+  try { fs.writeFileSync(claimFile(id, gen), `${process.pid} channel`, { flag: 'wx' }); held.add(id); return true } catch { return false }
+}
+
+// ---------- reading notes ----------
+// Every sweep (each chat's, the host's) looks at every note, and notes are kept for good: after a year that's
+// thousands of files read and parsed every 30 seconds, in every Handoff process. So each note is kept here and
+// read again only when its file changes (mtime or size), and a done note, which doesn't change again, isn't even
+// looked at again. Callers get copies, so changing one can't change the cache.
+const noteCache = new Map() // file name -> { mtimeMs, size, note }
+export function readNotes() {
+  let names
+  try { names = fs.readdirSync(NOTES).filter(f => f.endsWith('.json')) } catch { return [] }
+  if (noteCache.size > names.length) { const now = new Set(names); for (const k of noteCache.keys()) if (!now.has(k)) noteCache.delete(k) }
+  const out = []
+  for (const f of names) {
+    let c = noteCache.get(f)
+    if (!c || c.note.status !== 'done') {
+      try {
+        const st = fs.statSync(path.join(NOTES, f))
+        if (!c || st.mtimeMs !== c.mtimeMs || st.size !== c.size) {
+          c = { mtimeMs: st.mtimeMs, size: st.size, note: JSON.parse(fs.readFileSync(path.join(NOTES, f), 'utf8')) }
+          noteCache.set(f, c)
+        }
+      } catch { noteCache.delete(f); continue } // gone, or half-written: next time
+    }
+    out.push({ ...c.note })
+  }
+  return out
 }
 
 export function currentClaim(id) {
@@ -133,20 +161,13 @@ function tick(now = Date.now()) {
 }
 export const claimLost = c => !alive(c.pid) || (c.age > LEASE_MS() && Date.now() - awakeSince > LEASE_MS())
 export function renewClaims() {
-  let files = []
-  try { files = fs.readdirSync(NOTES).filter(f => /\.claim(\.\d+)?$/.test(f)) } catch { return }
   const now = new Date()
-  for (const f of files) {
-    const file = path.join(NOTES, f)
+  for (const id of held) {
     try {
-      if (Number(fs.readFileSync(file, 'utf8').split(' ')[0]) !== process.pid) continue
-      // Only the newest generation counts, and only while the note isn't done.
-      const id = f.replace(/\.claim(\.\d+)?$/, '')
       const c = currentClaim(id)
-      if (c?.pid !== process.pid) continue
-      const n = JSON.parse(fs.readFileSync(noteFile(id), 'utf8'))
-      if (n.status !== 'done') fs.utimesSync(file, now, now)
-    } catch {}
+      if (c?.pid !== process.pid || JSON.parse(fs.readFileSync(noteFile(id), 'utf8')).status === 'done') { held.delete(id); continue }
+      fs.utimesSync(claimFile(id, c.gen), now, now)
+    } catch { held.delete(id) }
   }
 }
 // For a note whose claim's process died: hands a recent one to take(note, gen) flagged as rescued,
@@ -428,11 +449,7 @@ const dayOf = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0
 export function recap(now = new Date()) {
   const day = dayOf(now)
   const chats = {}
-  let files = []
-  try { files = fs.readdirSync(NOTES).filter(f => f.endsWith('.json')) } catch {}
-  for (const f of files) {
-    let n
-    try { n = JSON.parse(fs.readFileSync(path.join(NOTES, f), 'utf8')) } catch { continue }
+  for (const n of readNotes()) {
     if (n.status !== 'done' || n.source === 'email' || !n.doneAt || dayOf(new Date(n.doneAt)) !== day) continue
     ;(chats[n.chat || n.to || 'Claude'] ??= []).push({ t: n.text.split('\n')[0].slice(0, 80), at: n.doneAt })
   }
@@ -443,6 +460,7 @@ export function recap(now = new Date()) {
 /// Sends today's recap once, after the recap hour, if anything got done. `post` sends it to the watch.
 export async function sendRecapIfDue(post, now = new Date()) {
   if (now.getHours() < RECAP_HOUR()) return false
+  if (fs.existsSync(path.join(DIR, `recap-${dayOf(now)}`))) return false // sent already: don't even look at the notes
   const r = recap(now)
   if (!r.lines.length) return false
   const marker = path.join(DIR, `recap-${r.recap}`)
