@@ -22,6 +22,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { WINDOWS, claudeCommand, findProcesses, keepAwake, openTerminalWindow } from './platform.mjs'
 import { CONFIG, DIR, NOTES, OWN_RELAY, alive, ownRelay, events, noteFile, open, readConfig, RESCUED, housekeeping, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from '../server/relay.mjs'
 
 const SERVER = fileURLToPath(new URL('../server/handoff.mjs', import.meta.url))
@@ -174,8 +175,9 @@ if (cmd === 'start') {
   // Tells this session's Handoff server that it's listening, so it (not other open sessions) takes the notes.
   const opts = { stdio: 'inherit', env: { ...process.env, CLAUDE_WATCH_NOTES_CHANNEL: '1', CLAUDE_WATCH_NOTES_NAME: name } }
   stayAwake()
-  if (process.platform === 'darwin') run('caffeinate', ['-i', 'claude', ...claudeArgs], opts)
-  else run('claude', claudeArgs, opts)
+  // Kept awake while it runs: caffeinate on macOS, systemd-inhibit on Linux, the power API on Windows (cli/platform.mjs).
+  const [file, ...argv] = keepAwake([...claudeCommand(), ...claudeArgs])
+  run(file, argv, opts)
   // The watch's Projects screen: this folder's git status while the chat is open, checked every
   // minute and sent when it changes (or every 15 minutes).
   const report = async () => postChanged(`repo ${name}`, { repo: name, ...(await gitStatus(process.cwd())) })
@@ -392,12 +394,12 @@ async function hostMenu(choice) {
   if (answer !== '2' && answer !== '3') { console.error('Pick 1, 2 or 3.'); process.exit(1) }
   const self = fileURLToPath(import.meta.url)
   let others = []
-  try { others = execFileSync('pgrep', ['-f', 'node .*handoff(\\.mjs)? host'], { encoding: 'utf8' }).split('\n').filter(p => p && Number(p) !== process.pid) } catch {}
+  others = findProcesses('node .*handoff(\\.mjs)? host')
   if (others.length) console.log('A host is already running, so that one keeps hosting.\n')
   else {
     const log = fs.openSync(path.join(DIR, 'host.log'), 'a')
     // Its own process group, so Ctrl+C in the chat (Claude's own key) doesn't reach it. We stop it when the chat ends.
-    const bg = spawn(process.execPath, [self, 'host', process.cwd()], { stdio: ['ignore', log, log], detached: true })
+    const bg = spawn(process.execPath, [self, 'host', process.cwd()], { stdio: ['ignore', log, log], detached: true, windowsHide: true })
     process.on('exit', () => { try { bg.kill('SIGTERM') } catch {} })
     process.on('SIGINT', () => {}) // the chat's, not ours: wait for it to end
     for (const sig of ['SIGTERM', 'SIGHUP']) process.on(sig, () => process.exit(128 + os.constants.signals[sig]))
@@ -434,7 +436,8 @@ async function hostResume(name) {
   if (chat.host) {
     console.log(`Opening "${chat.name}" in ${chat.dir}. If the host gets a note for it meanwhile, it runs in the same chat;\n` +
       'what you both say ends up in it.\n')
-    run('claude', ['--resume', chat.session, ...mcpArgs()], { stdio: 'inherit', cwd: chat.dir })
+    const [claude, ...pre] = claudeCommand()
+    run(claude, [...pre, '--resume', chat.session, ...mcpArgs()], { stdio: 'inherit', cwd: chat.dir })
   } else {
     console.log(`Opening "${chat.name}" in ${chat.dir}, listening for the watch (handoff start --resume).` +
       ' If it is still open somewhere else, close that one.\n')
@@ -647,7 +650,7 @@ function host(root) {
     // A Terminal window that shows this chat's log as Claude works.
     const script = terminalScript(`Handoff: ${name}`, [`exec tail -n +1 -F ${q(logFile(name))}`])
     if (dryRun) return console.log(`LAUNCH ${JSON.stringify({ dir, name, session: chat.session, script })}`)
-    openTerminal(script)
+    openTerminal(script, `Handoff: ${name}`, { tail: logFile(name) })
   }
 
   // "Open on computer" on the watch: the chat as a normal Claude Code window, continuing its
@@ -661,20 +664,20 @@ function host(root) {
       `cd ${q(chat.dir)} || exit 1`,
       chat.started ? `exec ${q(claude)} --resume ${q(chat.session)}` : `exec ${q(claude)}`,
     ])
-    console.log(`Opening chat "${name}" in Terminal`)
-    logTo(name, `━━ Opened in Terminal on this Mac.${chat.started ? '' : ' (No notes yet, so that window is a new conversation.)'}\n`)
+    console.log(`Opening chat "${name}" in a terminal window`)
+    logTo(name, `━━ Opened in a terminal window on this computer.${chat.started ? '' : ' (No notes yet, so that window is a new conversation.)'}\n`)
     if (dryRun) return console.log(`OPEN ${JSON.stringify({ dir: chat.dir, name, session: chat.session, script })}`)
-    openTerminal(script)
+    openTerminal(script, `Claude: ${name}`, { cwd: chat.dir, argv: [...(WINDOWS ? claudeCommand() : [claude]), ...(chat.started ? ['--resume', chat.session] : [])] })
   }
 
   // A one-shot Terminal script: deletes itself, sets the window title, runs `lines`. Values are single-quoted.
   function terminalScript(title, lines) {
     return ['#!/bin/sh', 'rm -f "$0"', `printf '\\033]0;%s\\007' ${q(title)}`, ...lines].join('\n') + '\n'
   }
-  function openTerminal(script) {
-    const file = path.join(os.tmpdir(), `handoff-${crypto.randomUUID()}.command`)
-    fs.writeFileSync(file, script, { mode: 0o700 })
-    execFile('open', ['-a', 'Terminal', file], e => { if (e) console.error(`Couldn't open Terminal: ${e.message}`) })
+  // Terminal on macOS, the desktop's terminal on Linux, a console window on Windows (cli/platform.mjs).
+  function openTerminal(script, title, what) {
+    const opened = openTerminalWindow(script, title, what, e => console.error(`Couldn't open a terminal window: ${e.message}`))
+    if (!opened) console.log(`No desktop to open a terminal window on. ${what.tail ? `Follow the chat with: tail -f ${what.tail}` : `Open it with: cd ${what.cwd} && ${what.argv.join(' ')}`}`)
   }
   // Terminal windows may not have the same PATH as this one, so use the full path to claude.
   function whichClaude() {
@@ -736,7 +739,8 @@ function host(root) {
     delete env.CLAUDE_WATCH_NOTES_CHANNEL // its plugin server must not claim other notes
     let result = '', failed = null, sawSession = false, stopped = false
     await new Promise(resolve => {
-      const child = spawn(process.env.CLAUDE_WATCH_NOTES_CLAUDE || 'claude', args, { cwd: chat.dir, env, stdio: ['pipe', 'pipe', 'pipe'] })
+      const [claude, ...pre] = claudeCommand()
+      const child = spawn(claude, [...pre, ...args], { cwd: chat.dir, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
       running.set(n.to, child)
       child.on('error', e => { failed = e.code === 'ENOENT' ? '`claude` not found' : e.message; resolve() })
       child.stdin.end(prompt) // on stdin, so a note starting with "-" can't be read as an option

@@ -304,6 +304,15 @@ export function savePhoto(p) {
   if (process.env.CLAUDE_WATCH_NOTES_NO_PHOTOS) return marker // tests
   const bytes = Buffer.from(p.photo, 'base64')
   const ext = mediaKind(bytes) ?? 'jpg'
+  // Not a Mac, so no Photos: the picture goes in Pictures/Handoff instead.
+  if (process.platform !== 'darwin') {
+    const dir = path.join(os.homedir(), 'Pictures', 'Handoff')
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, `${new Date(Date.parse(p.ts)).toISOString().replace(/[:.]/g, '-')}-${name.slice(0, 8)}.${ext}`), bytes, { flag: 'wx' })
+    } catch (e) { if (e.code !== 'EEXIST') console.error(`handoff: couldn't save a picture to ${dir}: ${e.message}`) }
+    return marker
+  }
   // Photos copies it into its library, so the file only has to last until the import is done.
   const file = path.join(os.tmpdir(), `handoff-${name}.${ext}`)
   try { fs.writeFileSync(file, bytes, { mode: 0o600 }) } catch { return null }

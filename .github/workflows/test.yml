@@ -15,3 +15,17 @@ jobs:
         with:
           node-version: 22
       - run: npm test
+
+  # Handoff on Linux and Windows: the platform layer (cli/platform.mjs), `handoff start`, and the server.
+  other-systems:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test

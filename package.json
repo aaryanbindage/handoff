@@ -15,7 +15,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/server.test.mjs"
+    "test": "node --test test/server.test.mjs test/platform.test.mjs"
   },
   "license": "MIT",
   "keywords": [

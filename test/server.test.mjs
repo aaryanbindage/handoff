@@ -9,11 +9,12 @@ import path from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { startMock } from './mock-ntfy.mjs'
 import { startRelay } from '../server/relay-server.mjs'
+import { fileURLToPath } from 'node:url'
 
 // Never set up transcription (a 466 MB download) for the throwaway Macs these tests make.
 process.env.CLAUDE_WATCH_NOTES_NO_WHISPER = '1'
 
-const SERVER = new URL('../server/handoff.mjs', import.meta.url).pathname
+const SERVER = fileURLToPath(new URL('../server/handoff.mjs', import.meta.url))
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 // ---- the watch side, mirroring App.swift (CryptoKit AES.GCM combined, base64) ----
@@ -793,7 +794,7 @@ describe('sessions, restarts and the network', () => {
 })
 
 describe('host command (new chats from the watch)', () => {
-  const CLI = new URL('../cli/handoff.mjs', import.meta.url).pathname
+  const CLI = fileURLToPath(new URL('../cli/handoff.mjs', import.meta.url))
   test('host --resume / -r opens a Handoff chat (host or start), picked by name or from the list', async () => {
     const dir = tmpDir()
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cwn-root-')))
@@ -949,7 +950,7 @@ describe('host command (new chats from the watch)', () => {
     fs.mkdirSync(path.join(root, 'website'))
     const calls = path.join(dir, 'fake-claude.jsonl')
     const env = { ...process.env, CLAUDE_WATCH_NOTES_DIR: dir, CLAUDE_WATCH_NOTES_RELAY: mock.url, CLAUDE_WATCH_NOTES_HOST_DRYRUN: '1',
-      CLAUDE_WATCH_NOTES_CLAUDE: new URL('./fake-claude.mjs', import.meta.url).pathname, FAKE_CLAUDE_LOG: calls,
+      CLAUDE_WATCH_NOTES_CLAUDE: fileURLToPath(new URL('./fake-claude.mjs', import.meta.url)), FAKE_CLAUDE_LOG: calls,
       CLAUDE_WATCH_NOTES_SWEEP_MS: '200', CLAUDE_WATCH_NOTES_CHANNEL: '1' }
     let h = spawn(process.execPath, [CLI, 'host', root], { env })
     spawned.add(h)
@@ -1030,7 +1031,7 @@ describe('host command (new chats from the watch)', () => {
 })
 
 describe('mail command (email Claude through the Mail app)', () => {
-  const CLI = new URL('../cli/handoff.mjs', import.meta.url).pathname
+  const CLI = fileURLToPath(new URL('../cli/handoff.mjs', import.meta.url))
   let dir, s, mailbox, log, failFile, h, out
   const box = () => JSON.parse(fs.readFileSync(mailbox, 'utf8'))
   const send = m => fs.writeFileSync(mailbox, JSON.stringify({ ...box(), sent: [...box().sent, { to: 'me+claude@gmail.com', at: new Date().toISOString(), ...m }] }))
@@ -1041,7 +1042,7 @@ describe('mail command (email Claude through the Mail app)', () => {
   function startMail(args = []) {
     out = ''
     h = spawn(process.execPath, [CLI, 'mail', ...args], { env: { ...process.env, CLAUDE_WATCH_NOTES_DIR: dir, CLAUDE_WATCH_NOTES_MAIL_MS: '150',
-      CLAUDE_WATCH_NOTES_OSASCRIPT: new URL('./fake-osascript.mjs', import.meta.url).pathname, FAKE_MAIL: mailbox, FAKE_MAIL_LOG: log, FAKE_MAIL_FAIL: failFile } })
+      CLAUDE_WATCH_NOTES_OSASCRIPT: fileURLToPath(new URL('./fake-osascript.mjs', import.meta.url)), FAKE_MAIL: mailbox, FAKE_MAIL_LOG: log, FAKE_MAIL_FAIL: failFile } })
     spawned.add(h)
     h.stdout.on('data', d => { out += d }); h.stderr.on('data', d => { out += d })
     return h
@@ -1111,7 +1112,7 @@ describe('mail command (email Claude through the Mail app)', () => {
     const fresh = tmpDir(), two = path.join(fresh, 'two.json')
     fs.writeFileSync(two, JSON.stringify({ accounts: ['a@gmail.com', 'b@gmail.com', 'me@icloud.com'], sent: [] }))
     const env = { ...process.env, CLAUDE_WATCH_NOTES_DIR: fresh, CLAUDE_WATCH_NOTES_MAIL_MS: '150',
-      CLAUDE_WATCH_NOTES_OSASCRIPT: new URL('./fake-osascript.mjs', import.meta.url).pathname, FAKE_MAIL: two }
+      CLAUDE_WATCH_NOTES_OSASCRIPT: fileURLToPath(new URL('./fake-osascript.mjs', import.meta.url)), FAKE_MAIL: two }
     const run = (args, ms) => new Promise(r => {
       const p = spawn(process.execPath, [CLI, 'mail', ...args], { env })
       spawned.add(p)
@@ -1273,7 +1274,7 @@ describe('pair command', () => {
 })
 
 describe('inbox and done commands (/handoff:inbox without the plugin running a server)', () => {
-  const CLI = new URL('../cli/handoff.mjs', import.meta.url).pathname
+  const CLI = fileURLToPath(new URL('../cli/handoff.mjs', import.meta.url))
   const run = (args, env) => new Promise(r => {
     const p = spawn(process.execPath, [CLI, ...args], { env })
     spawned.add(p)
@@ -1448,7 +1449,7 @@ describe('screen-control extra (extras/screen)', () => {
     fs.mkdirSync(path.join(dir, 'notes'))
     const noteFor = (id, more) => fs.writeFileSync(path.join(dir, 'notes', `${id}.json`), JSON.stringify({ id, text: 'x', ...more }))
     noteFor('allowed', {}); noteFor('not-allowed', { screen: false }) // apps before 1.5 send no `screen`: allowed
-    const srv = spawn(process.execPath, [new URL('../extras/screen/server.mjs', import.meta.url).pathname], { env: { ...process.env, HANDOFF_SCREENCTL: ctl, CLAUDE_WATCH_NOTES_DIR: dir, HANDOFF_NOTE: 'allowed' } })
+    const srv = spawn(process.execPath, [fileURLToPath(new URL('../extras/screen/server.mjs', import.meta.url))], { env: { ...process.env, HANDOFF_SCREENCTL: ctl, CLAUDE_WATCH_NOTES_DIR: dir, HANDOFF_NOTE: 'allowed' } })
     spawned.add(srv)
     let buf = ''
     const waiting = new Map()
@@ -1475,7 +1476,7 @@ describe('screen-control extra (extras/screen)', () => {
     fs.rmSync(path.join(dir, 'locked'))
     srv.kill()
     // A note sent with Settings → Computer use off: every tool refuses.
-    const off = spawn(process.execPath, [new URL('../extras/screen/server.mjs', import.meta.url).pathname], { env: { ...process.env, HANDOFF_SCREENCTL: ctl, CLAUDE_WATCH_NOTES_DIR: dir, HANDOFF_NOTE: 'not-allowed' } })
+    const off = spawn(process.execPath, [fileURLToPath(new URL('../extras/screen/server.mjs', import.meta.url))], { env: { ...process.env, HANDOFF_SCREENCTL: ctl, CLAUDE_WATCH_NOTES_DIR: dir, HANDOFF_NOTE: 'not-allowed' } })
     spawned.add(off)
     const r = await new Promise(resolve => {
       off.stdout.on('data', d => resolve(JSON.parse(String(d).split('\n')[0])))

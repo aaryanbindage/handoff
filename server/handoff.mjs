@@ -15,6 +15,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { computerName, which } from '../cli/platform.mjs'
 import { CONFIG, DIR, NOTES, RELAY, alive, ownRelay, currentClaim, events, noteFile, open, readConfig, RESCUED, housekeeping, mediaKind, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from './relay.mjs'
 
 const CURSOR = path.join(DIR, 'cursor')
@@ -39,7 +40,7 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--nearby') {
   const macPub = mac.publicKey.export({ type: 'spki', format: 'der' })
   let session // { key, sas } once a watch said hello
   let busy = false
-  const name = (() => { try { return execFileSync('scutil', ['--get', 'ComputerName'], { encoding: 'utf8' }).trim() } catch { return 'Mac' } })()
+  const name = computerName()
   const body = req => new Promise((resolve, reject) => {
     let d = ''
     req.on('data', c => { d += c; if (d.length > 64 * 1024) { req.destroy(); reject(new Error('too big')) } })
@@ -89,8 +90,12 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--nearby') {
   })
   await new Promise(r => server.listen(Number(process.env.CLAUDE_WATCH_NOTES_NEARBY_PORT) || 0, '0.0.0.0', r))
   const port = server.address().port
-  // macOS's own Bonjour tool; it keeps announcing until we exit.
-  const dnssd = process.env.CLAUDE_WATCH_NOTES_NO_BONJOUR ? null : spawn('dns-sd', ['-R', name, '_handoff._tcp', 'local', String(port), 'v=1'], { stdio: 'ignore' })
+  // Bonjour: dns-sd on macOS (and Windows with Bonjour installed), Avahi on Linux. It keeps announcing until we exit.
+  const [bonjour, ...bonjourArgs] = which('dns-sd') ? ['dns-sd', '-R', name, '_handoff._tcp', 'local', String(port), 'v=1']
+    : which('avahi-publish-service') ? ['avahi-publish-service', name, '_handoff._tcp', String(port), 'v=1'] : [null]
+  if (!bonjour && !process.env.CLAUDE_WATCH_NOTES_NO_BONJOUR) console.error('  No Bonjour here (dns-sd, or avahi-publish-service on Linux), so the watch can\'t find this computer. Use handoff pair CODE instead.')
+  const dnssd = process.env.CLAUDE_WATCH_NOTES_NO_BONJOUR || !bonjour ? null : spawn(bonjour, bonjourArgs, { stdio: 'ignore', windowsHide: true })
+  dnssd?.on('error', () => {})
   process.on('exit', () => dnssd?.kill())
   console.log(`\n  Pairing nearby (experimental) as "${name}", port ${port}.\n\n` +
     '  On the watch: open Hand-Off, tap "Find my Mac", and pick this Mac. Both will show a number.\n  Waiting up to 10 minutes…\n')
@@ -116,7 +121,7 @@ function lobbySession(shared, watchPub, macPub) {
 if (process.argv[2] === 'pair' && process.argv[3] === '--lobby') {
   const readline = await import('node:readline')
   const { execFileSync, spawn } = await import('node:child_process')
-  const name = (() => { try { return execFileSync('scutil', ['--get', 'ComputerName'], { encoding: 'utf8' }).trim() } catch { return 'Mac' } })()
+  const name = computerName()
   let ip = process.env.CLAUDE_WATCH_NOTES_LOBBY_IP
   if (!ip) try { ip = (await (await fetch(LOBBY_IP, { signal: AbortSignal.timeout(10_000) })).text()).trim() } catch {}
   const lobby = ip && /^[\d.:a-f]{3,45}$/i.test(ip) ? lobbyURL(ip) : null
