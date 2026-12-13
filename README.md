@@ -76,7 +76,8 @@ Optional, off unless you install them: let the chats Handoff opens use your Mac'
 away, even with the lid closed. `handoff extras install all` sets up screen control,
 [Deskhand](extras/deskhand/) (Karam Lamba) as Claude's `computer` tool, a [fake lock screen](extras/cover/)
 that opens with your real password and gets out of Claude's way, and
-[LidWake](https://github.com/aaryanbindage/Lidwake) to keep running with the lid closed. See
+[LidWake](https://github.com/aaryanbindage/Lidwake) to keep running with the lid closed (and, when the battery
+runs low, Claude saves its work and sends you a summary before the Mac sleeps). See
 [extras/](extras/) for what each one changes and what macOS still asks you.
 
 ## Email (optional)

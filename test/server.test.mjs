@@ -475,6 +475,54 @@ describe('approvals from the watch (permission relay)', () => {
     await s.stop()
   })
 
+  test('low battery under LidWake: the chat is told once to save its work and report', async () => {
+    const dir = tmpDir(); const cfg = pairDir(dir)
+    const s = startServer(dir, { env: { CLAUDE_WATCH_NOTES_SWEEP_MS: '200' } })
+    await s.ready
+    await connected(cfg.topic)
+    const n = note('refactor the parser')
+    await post(cfg.topicURL, seal(n, cfg.key))
+    const first = await s.waitFor(pushFor(n.id))
+    assert.equal(first.params.meta.battery, undefined) // not low yet: a plain note
+    const low = path.join(dir, 'low-battery')
+    fs.writeFileSync(low, JSON.stringify({ pct: 14, ts: '2026-01-01T00:00:00.000Z' }))
+    const warn = await s.waitFor(m => m.params?.meta?.source === 'battery', 5000, 'battery warning')
+    assert.equal(warn.params.meta.note_id, n.id)
+    assert.equal(warn.params.meta.battery, '14')
+    assert.match(warn.params.content, /battery is at 14%/)
+    assert.match(warn.params.content, new RegExp(`watch_note_done with note_id ${n.id}`))
+    fs.writeFileSync(low, JSON.stringify({ pct: 12, ts: '2026-01-01T00:00:00.000Z' })) // same low spell, lower
+    await sleep(800)
+    assert.equal(s.pushes().filter(m => m.params.meta.source === 'battery').length, 1)
+    await s.stop()
+  })
+
+  test('a note that arrives while the battery is low says so; a stale low-battery file is ignored', async () => {
+    const dir = tmpDir(); const cfg = pairDir(dir)
+    const low = path.join(dir, 'low-battery')
+    fs.writeFileSync(low, JSON.stringify({ pct: 13, ts: '2026-01-01T00:00:00.000Z' }))
+    const old = (Date.now() - 10 * 60_000) / 1000
+    fs.utimesSync(low, old, old) // nobody has checked the battery for 10 minutes
+    const s = startServer(dir, { env: { CLAUDE_WATCH_NOTES_SWEEP_MS: '200' } })
+    await s.ready
+    await connected(cfg.topic)
+    const a = note('first')
+    await post(cfg.topicURL, seal(a, cfg.key))
+    const pa = await s.waitFor(pushFor(a.id))
+    assert.equal(pa.params.meta.battery, undefined)
+    assert.doesNotMatch(pa.params.content, /battery/)
+    await s.request('tools/call', { name: 'watch_note_done', arguments: { note_id: a.id, summary: 'done' } })
+    fs.writeFileSync(low, JSON.stringify({ pct: 13, ts: '2026-01-02T00:00:00.000Z' })) // fresh
+    const b = note('second')
+    await post(cfg.topicURL, seal(b, cfg.key))
+    const pb = await s.waitFor(pushFor(b.id))
+    assert.equal(pb.params.meta.battery, '13')
+    assert.match(pb.params.content, /^second\n\n\(Handoff: the Mac's battery is at 13%/)
+    await sleep(800)
+    assert.equal(s.pushes().filter(m => m.params.meta.source === 'battery').length, 0) // the note already said so
+    await s.stop()
+  })
+
   test('sessions that aren\'t listening don\'t offer approvals or forward prompts', async () => {
     const dir = tmpDir(); const cfg = pairDir(dir)
     const s = startServer(dir, { init: false, env: { CLAUDE_WATCH_NOTES_CHANNEL: '' } })

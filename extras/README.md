@@ -21,6 +21,13 @@ or host starts, it pulls LidWake, and when that brings a new version it runs Lid
 terminal, since it asks for your Mac password, and not while a LidWake session runs; otherwise it tells you
 to run `handoff extras install lidwake`). Its own README explains it.
 
+With LidWake on, a chat keeps going with the lid closed until the battery is at 10%, when the Mac sleeps. So
+it doesn't just stop mid-note, Handoff watches the battery: at 15% it tells each chat to finish the step it's
+on, save its work (committing it in a git repo) and call `watch_note_done`, so you get a summary on your watch
+of what got done and what's left before the Mac sleeps. Notes that arrive while the battery is that low
+carry the same warning, and plugging in clears it. To see the battery or stop LidWake from your phone, run
+`lidwake remote`.
+
 ## What the install does
 
 - **screen**: builds `screenctl` with `swiftc` and turns the screen tools on for new chats.

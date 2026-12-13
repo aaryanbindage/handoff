@@ -138,8 +138,9 @@ function lidAwake() {
   if (!now) {
     try { lw(['start', '--cmd', `! pgrep -qf '${HANDOFF_RUNNING}'`, '--battery', '10', '--max', '0', '-b']) } catch { return false }
     fs.writeFileSync(ours, session() || '') // which session is ours: its start time
-    console.log('LidWake is on: you can close the lid. It stops when Handoff does, or at 10% battery.\n')
-  } else if (!isOurs()) return (lidAwakeState = true) // yours: yours to stop
+    console.log('LidWake is on: you can close the lid. It stops when Handoff does, or at 10% battery; before that, at\n' +
+      `${LOW_AT}%, Claude saves its work and reports to your watch. Check on it from your phone: lidwake remote\n`)
+  } else if (!isOurs()) { watchBattery(); return (lidAwakeState = true) } // yours: yours to stop
   process.on('exit', () => {
     let others = []
     try { others = execFileSync('pgrep', ['-f', HANDOFF_RUNNING], { encoding: 'utf8' }).split('\n').filter(p => p && Number(p) !== process.pid) } catch {}
@@ -149,7 +150,38 @@ function lidAwake() {
   })
   // So Ctrl+C runs that too (host has its own handlers, which exit).
   setImmediate(() => { for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) if (!process.listenerCount(sig)) process.on(sig, () => process.exit(128 + os.constants.signals[sig])) })
+  watchBattery()
   return (lidAwakeState = true)
+}
+
+// Low battery: LidWake lets the Mac sleep at 10%, which would cut Claude off mid-note. At LOW_AT% (on battery,
+// during a LidWake session) this writes LOW_BATTERY and touches it each minute while it stays low; the Handoff
+// server in each chat sees it and tells Claude to save its work and report to the watch (server/handoff.mjs,
+// warnLowBattery). The server runs no programs itself, so the check lives here. Charging clears it.
+const LOW_BATTERY = path.join(DIR, 'low-battery')
+const LOW_AT = Number(process.env.CLAUDE_WATCH_NOTES_LOW_BATTERY) || 15
+const lowNow = () => { try { return Date.now() - fs.statSync(LOW_BATTERY).mtimeMs < 3 * 60_000 ? JSON.parse(fs.readFileSync(LOW_BATTERY, 'utf8')) : null } catch { return null } }
+let batteryTimer
+function watchBattery() {
+  if (batteryTimer) return
+  const check = () => {
+    let batt = ''
+    try { batt = execFileSync('pmset', ['-g', 'batt'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }) } catch { return }
+    const pct = Number(/(\d+)%/.exec(batt)?.[1])
+    const draining = batt.includes("'Battery Power'")
+    if (!draining || !(pct <= LOW_AT + 2)) { fs.rmSync(LOW_BATTERY, { force: true }); return } // charging, or comfortably above: a new spell next time
+    if (pct > LOW_AT) return
+    let active = false
+    try { active = execFileSync('lidwake', ['status', '--short'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).startsWith('active') } catch {}
+    if (!active) return
+    // Nothing printed: under `handoff start` this terminal belongs to Claude Code.
+    let spell = null
+    try { spell = JSON.parse(fs.readFileSync(LOW_BATTERY, 'utf8')).ts } catch {}
+    try { writeAtomic(LOW_BATTERY, JSON.stringify({ pct, ts: spell || new Date().toISOString() })) } catch {} // same spell: same ts, so chats warn once
+  }
+  check()
+  batteryTimer = setInterval(check, 60_000)
+  batteryTimer.unref()
 }
 
 // Transcribing recordings from the watch (server/relay.mjs transcribe) needs whisper-cpp and a speech
@@ -766,7 +798,9 @@ function host(root) {
       'a summary (plain text, shown in full on their watch; for a question, the whole answer), optionally a suggestion (the next prompt they would likely send)' +
       (n.shots === false ? ' (they turned screenshots off on the watch: no image). ' : ' and, if it changed something ') +
       (n.shots === false ? '' : 'they can look at, image: the path of a small screenshot of it (PNG or JPEG under 300 KB), or of an MP4 clip if it moves (ffmpeg -y -t 6 -i VIDEO -vf "fps=30,scale=480:-2" -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart CLIP.mp4; if the watch can\'t play videos, watch_note_done says to send a GIF instead). ') +
-      'If you reach a real choice only they can make, you may ask once with watch_ask (they tap an answer on the watch).'
+      'If you reach a real choice only they can make, you may ask once with watch_ask (they tap an answer on the watch).' +
+      (lowNow() ? `\n\nThe Mac's battery is at ${lowNow().pct}%, and LidWake lets it sleep at 10%, which would stop you mid-task. ` +
+        'Keep this short, or save your work (commit it if this is a git repo) and call watch_note_done with what is left before then.' : '')
     const args = ['-p', '--permission-mode', 'auto', '--output-format', 'stream-json', '--verbose',
       ...mcpArgs(n), '--allowedTools', 'mcp__handoff__watch_note_done', 'mcp__handoff__watch_ask', ...(screenOn() && n.screen !== false ? SCREEN_TOOLS : []),
       ...(chat.started ? ['--resume', chat.session] : ['--session-id', chat.session])]

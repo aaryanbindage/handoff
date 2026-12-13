@@ -343,10 +343,43 @@ const allNotes = () => fs.readdirSync(NOTES).filter(f => f.endsWith('.json'))
   .filter(Boolean).sort((a, b) => String(a.at).localeCompare(String(b.at)))
 
 function push(note) {
+  const low = lowBattery()
+  if (low) lowWarned = low.ts // this note already says so
   out({
     method: 'notifications/claude/channel',
-    params: { content: (note.rescued ? RESCUED : '') + note.text, meta: { note_id: note.id, at: note.at, ...(note.source && { source: note.source }), ...(note.shots === false && { screenshots: 'off' }) } },
+    params: { content: (note.rescued ? RESCUED : '') + note.text + (low ? `\n\n${lowBatteryAdvice(low.pct)} Keep this short, or save your work and call watch_note_done with what's left before then.` : ''),
+      meta: { note_id: note.id, at: note.at, ...(note.source && { source: note.source }), ...(note.shots === false && { screenshots: 'off' }), ...(low && { battery: String(low.pct) }) } },
   })
+}
+
+// ---------- low battery (LidWake) ----------
+// With the LidWake extra, the Mac runs with the lid closed until the battery is at 10%, then sleeps, which
+// would cut Claude off mid-note with nothing reaching the watch. A little before that, `handoff start` and
+// `handoff host` (which run LidWake; this file runs nothing) write LOW_BATTERY: {pct, ts}, and touch it each
+// minute while the battery stays low. Each chat then tells Claude, once per low spell, to save its work and
+// report, so the summary reaches the watch before the Mac sleeps. Notes that arrive meanwhile carry the warning.
+const LOW_BATTERY = path.join(DIR, 'low-battery')
+const LOW_FRESH_MS = 3 * 60_000
+function lowBattery() {
+  try {
+    if (Date.now() - fs.statSync(LOW_BATTERY).mtimeMs > LOW_FRESH_MS) return null // nobody's checking anymore
+    const b = JSON.parse(fs.readFileSync(LOW_BATTERY, 'utf8'))
+    return Number.isFinite(b.pct) && typeof b.ts === 'string' ? b : null
+  } catch { return null }
+}
+const lowBatteryAdvice = pct => `(Handoff: the Mac's battery is at ${pct}%, and LidWake lets it sleep at 10%, which will stop you mid-task.)`
+let lowWarned = null // the ts of the low spell this chat already warned about
+function warnLowBattery() {
+  const b = lowBattery()
+  if (!b || b.ts === lowWarned) return
+  const n = allNotes().find(n => n.status === 'sent' && currentClaim(n.id)?.pid === process.pid)
+  if (!n) return // idle: nothing to save. A note that arrives while it's low carries the warning instead.
+  lowWarned = b.ts
+  log('low battery', b.pct, n.id)
+  out({ method: 'notifications/claude/channel', params: { content: `${lowBatteryAdvice(b.pct)} Wrap up now: finish the step you're on, ` +
+    `save your work (commit it if this is a git repo), don't start anything long, and call watch_note_done with note_id ${n.id}: ` +
+    'what got done, what is left, and that the battery ran low. That summary reaches the watch before the Mac sleeps.',
+  meta: { note_id: n.id, source: 'battery', battery: String(b.pct) } } })
 }
 
 // Messages back to the watch are sealed with the pairing key on side topics it polls:
@@ -664,6 +697,7 @@ function sweep() {
   runDueSchedules()
   sendRecapIfDue(r => postBack('s', { ...r, ts: new Date().toISOString() }))
   housekeeping()
+  warnLowBattery()
   for (const n of allNotes()) {
     if (n.status === 'done') continue
     const c = currentClaim(n.id)
