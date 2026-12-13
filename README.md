@@ -144,6 +144,13 @@ Setup starts the relay on your Mac (and again at every login), and zrok gives it
 
 ## Notes
 
+- **Something not working?** Run `handoff doctor`. It checks pairing, the relay, Claude Code, staying awake,
+  your own relay and transcription on this computer, and says how to fix anything that's wrong.
+- **Nothing gets lost when the relay is down.** If a summary or screenshot can't reach the relay when Claude
+  finishes, it waits in `~/.claude-watch-notes/outbox` and is sent as soon as any Handoff process can (for up to
+  12 hours). A chat that crashes mid-note gives its note back: the next `handoff start` or `host` picks it up,
+  flagged so Claude checks what was already done.
+
 - ntfy.sh keeps messages for about 12 hours. The server saves them to disk as soon as they arrive, so this only matters if no Claude session is running for that whole time.
 - ntfy turns messages of 4 KB or more into file attachments, which ntfy.sh keeps for only about 3 hours. The server handles those, but a very long note (roughly 2,900+ characters) needs a session running within that window.
 
