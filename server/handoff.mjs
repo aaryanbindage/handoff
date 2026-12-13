@@ -685,7 +685,8 @@ setInterval(sweep, Number(process.env.CLAUDE_WATCH_NOTES_SWEEP_MS) || 30_000)
 function claimAndPush(n, gen = 0) {
   if (!forMe(n) || !tryClaim(n.id, gen)) return
   n = { ...n, status: 'sent' }
-  writeAtomic(noteFile(n.id), JSON.stringify(n, null, 2))
+  // It's ours now (the claim decides that), so it's pushed even if saving its status fails.
+  try { writeAtomic(noteFile(n.id), JSON.stringify(n, null, 2)) } catch (e) { log('saving', n.id, e.message) }
   push(n)
   beatSoon() // now working on it
 }

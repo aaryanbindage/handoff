@@ -15,6 +15,8 @@ import { fileURLToPath } from 'node:url'
 process.env.CLAUDE_WATCH_NOTES_NO_WHISPER = '1'
 
 const SERVER = fileURLToPath(new URL('../server/handoff.mjs', import.meta.url))
+// Some features are macOS-only (Terminal, Mail, screen control), and some tests use POSIX shell scripts.
+const MAC = process.platform === 'darwin', WIN = process.platform === 'win32'
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 // ---- the watch side, mirroring App.swift (CryptoKit AES.GCM combined, base64) ----
@@ -437,7 +439,7 @@ describe('approvals from the watch (permission relay)', () => {
     await s.stop()
   })
 
-  test('Open on computer brings this chat\'s Terminal window to the front', async () => {
+  test('Open on computer brings this chat\'s Terminal window to the front', { skip: !MAC && 'macOS only' }, async () => {
     const dir = tmpDir(); const cfg = pairDir(dir)
     const calls = path.join(dir, 'osascript.log'), fake = path.join(dir, 'osascript')
     fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$2" >> '${calls}'\necho Terminal\n`, { mode: 0o755 })
@@ -795,7 +797,7 @@ describe('sessions, restarts and the network', () => {
 
 describe('host command (new chats from the watch)', () => {
   const CLI = fileURLToPath(new URL('../cli/handoff.mjs', import.meta.url))
-  test('host --resume / -r opens a Handoff chat (host or start), picked by name or from the list', async () => {
+  test('host --resume / -r opens a Handoff chat (host or start), picked by name or from the list', { skip: WIN && 'uses a shell-script claude' }, async () => {
     const dir = tmpDir()
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cwn-root-')))
     for (const p of ['a', 'b']) fs.mkdirSync(path.join(root, p))
@@ -849,7 +851,7 @@ describe('host command (new chats from the watch)', () => {
     assert.deepEqual((await announced())[0].chats, ['chat 0', 'chat 1', 'chat 2', 'chat 3', 'chat 4', 'chat 5'])
     h.kill()
   })
-  test('lists projects, opens only listed ones, ignores stale/forged requests, quotes names safely', async () => {
+  test('lists projects, opens only listed ones, ignores stale/forged requests, quotes names safely', { skip: WIN && 'runs the Terminal script with /bin/sh' }, async () => {
     const dir = tmpDir(); const cfg = pairDir(dir)
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cwn-root-')))
     for (const d of ['website', 'app', '.hidden', 'website/src', 'website/src/deep', 'website/node_modules']) fs.mkdirSync(path.join(root, d))
@@ -1008,7 +1010,7 @@ describe('host command (new chats from the watch)', () => {
     await until(() => saved(later.id).status === 'done', 'note after restart')
     const last = ran().at(-1)
     assert.equal(last.args[last.args.indexOf('--resume') + 1], session)
-    assert.ok(JSON.parse(last.args[last.args.indexOf('--mcp-config') + 1]).mcpServers.screen.args[0].endsWith('extras/screen/server.mjs'))
+    assert.ok(JSON.parse(last.args[last.args.indexOf('--mcp-config') + 1]).mcpServers.screen.args[0].endsWith(path.join('extras', 'screen', 'server.mjs')))
     assert.ok(last.args.includes('mcp__screen__screen_click'))
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'host-chats.json'), 'utf8')).web.session, session) // a replayed request didn't start it over
     assert.equal(ran().filter(r => r.prompt.includes(first.id)).length, 1) // nothing re-run after the restart
@@ -1030,7 +1032,7 @@ describe('host command (new chats from the watch)', () => {
   })
 })
 
-describe('mail command (email Claude through the Mail app)', () => {
+describe('mail command (email Claude through the Mail app)', { skip: WIN && 'Mail is macOS-only; its fake is a script' }, () => {
   const CLI = fileURLToPath(new URL('../cli/handoff.mjs', import.meta.url))
   let dir, s, mailbox, log, failFile, h, out
   const box = () => JSON.parse(fs.readFileSync(mailbox, 'utf8'))
@@ -1174,7 +1176,7 @@ describe('pair command', () => {
     assert.equal(await run.exit, 0)
     const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'))
     assert.deepEqual(cfg, { topicURL: w.topic, key: w.key })
-    assert.equal(fs.statSync(path.join(dir, 'config.json')).mode & 0o777, 0o600)
+    if (!WIN) assert.equal(fs.statSync(path.join(dir, 'config.json')).mode & 0o777, 0o600) // Windows has no such modes
   })
 
   test('with your own relay, a watch that can move is told to, and the Mac follows', async () => {
@@ -1440,7 +1442,7 @@ describe('pair --nearby (experimental: no code, on the same network)', () => {
   })
 })
 
-describe('screen-control extra (extras/screen)', () => {
+describe('screen-control extra (extras/screen)', { skip: WIN && 'macOS only' }, () => {
   test('lists its tools and asks for a screenshot before a click', async () => {
     const dir = tmpDir()
     const ctl = path.join(dir, 'screenctl'), calls = path.join(dir, 'calls')

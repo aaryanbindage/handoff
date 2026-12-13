@@ -43,12 +43,24 @@ export function claudeCommand() {
   return [found || c]
 }
 
+// systemd-inhibit needs logind and permission to block sleep, which a server, container or SSH session may not
+// have; then it fails, and Claude would never start. So it's only used after a quick try succeeds.
+let inhibitOk
+function inhibitWorks() {
+  if (inhibitOk !== undefined) return inhibitOk
+  if (process.env.CLAUDE_WATCH_NOTES_NO_INHIBIT || !which('systemd-inhibit')) return (inhibitOk = false)
+  try {
+    execFileSync('systemd-inhibit', ['--what=idle:sleep', '--who=Handoff', '--why=check', '--mode=block', 'true'], { stdio: 'ignore', timeout: 5000 })
+    return (inhibitOk = true)
+  } catch { return (inhibitOk = false) }
+}
+
 // Keeps the computer from going to sleep on its own while `pid` runs (the lid closing is LidWake's job).
 // macOS: caffeinate -i. Linux: systemd-inhibit, where there is one. Windows: SetThreadExecutionState,
 // held by a hidden PowerShell that waits for `pid`. Returns [file, ...args] to run `argv` that way, or argv.
 export function keepAwake(argv, pid = process.pid) {
   if (MAC) return ['caffeinate', '-i', ...argv]
-  if (process.platform === 'linux' && which('systemd-inhibit') && !process.env.CLAUDE_WATCH_NOTES_NO_INHIBIT) {
+  if (process.platform === 'linux' && inhibitWorks()) {
     return ['systemd-inhibit', '--what=idle:sleep', '--who=Handoff', '--why=Claude is working on notes from your watch', '--mode=block', ...argv]
   }
   if (WINDOWS) {

@@ -77,7 +77,14 @@ export const noteFile = id => path.join(NOTES, `${id.replace(/[^\w-]/g, '')}.jso
 export const writeAtomic = (f, data) => {
   const tmp = `${f}.${process.pid}.tmp`
   fs.writeFileSync(tmp, data)
-  fs.renameSync(tmp, f)
+  // Windows won't replace a file that another process has open at that moment (EPERM, EACCES or EBUSY), which
+  // happens when several Handoff processes read the same note: try again for up to a second.
+  for (let i = 0; ; i++) {
+    try { fs.renameSync(tmp, f); break } catch (e) {
+      if (process.platform !== 'win32' || i >= 40 || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) { fs.rmSync(tmp, { force: true }); throw e }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
+    }
+  }
 }
 
 // Claim markers are generations: <id>.claim, then <id>.claim.1, .2… when a note is rescued.
