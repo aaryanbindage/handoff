@@ -172,6 +172,7 @@ struct Shot: Codable, Identifiable, Equatable, Hashable {
     var chat: String? = nil
     var saved = false
     var at = Date.now
+    var note: String? = nil // the note it's for, whose summary is shown under it
 }
 
 /// The evening recap: the notes each chat finished today, in the user's words.
@@ -831,7 +832,7 @@ final class Store {
                let body = try? JSONDecoder().decode(BackMessage.self, from: plain),
                let bytes = body.i.flatMap({ Data(base64Encoded: $0) }), let image = Picture(bytes),
                !shots.contains(where: { $0.id == id }) {
-                got.append((Shot(id: id, chat: body.chat), bytes, image))
+                got.append((Shot(id: id, chat: body.chat, note: body.note), bytes, image))
             }
         }
         try? FileManager.default.createDirectory(at: Self.shotsFolder, withIntermediateDirectories: true)
@@ -857,6 +858,12 @@ final class Store {
         shots[i].saved.toggle()
         Haptic.play(shots[i].saved ? .success : .click)
         pruneShots()
+    }
+
+    /// Claude's summary of the note a screenshot is for, once it has come.
+    func summary(for shot: Shot) -> String? {
+        guard let id = shot.note.flatMap(UUID.init(uuidString:)) else { return nil }
+        return notes.first { $0.id == id }?.answer
     }
 
     func deleteShot(_ shot: Shot) {
@@ -1464,6 +1471,9 @@ struct EditorView: View {
                             .accessibilityLabel("Screenshot")
                     }
                     .swipeActions { Button("Delete", role: .destructive) { store.deleteShot(shot) } }
+                    if let answer = store.summary(for: shot) {
+                        Text(answer).font(.caption2).foregroundStyle(.secondary).listRowBackground(Color.clear)
+                    }
                     if store.shots.count > 1 {
                         NavigationLink { GalleryView() } label: {
                             Label("All screenshots (\(store.shots.count))", systemImage: "photo.stack")
@@ -1787,6 +1797,9 @@ struct ShotView: View {
                 NavigationLink { ScreenshotView(picture: image) } label: {
                     PictureView(picture: image).clipShape(RoundedRectangle(cornerRadius: 8))
                 }
+            }
+            if let answer = store.summary(for: current) {
+                Text(answer).font(.caption2).foregroundStyle(.secondary).listRowBackground(Color.clear)
             }
             Button { store.toggleSave(current) } label: {
                 Label(current.saved ? String(localized: "Saved") : String(localized: "Save"),

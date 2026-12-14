@@ -15,7 +15,8 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { CONFIG, DIR, NOTES, RELAY, alive, ownRelay, currentClaim, events, noteFile, open, readConfig, RESCUED, housekeeping, mediaKind, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from './relay.mjs'
+import { computerName, which } from '../cli/platform.mjs'
+import { CONFIG, DIR, NOTES, RELAY, claimLost, keepRunning, readNotes, flushOutbox, queueBack, ownRelay, currentClaim, events, noteFile, open, readConfig, RESCUED, housekeeping, mediaKind, reclaim, runDueSchedules, saveNote, saveSchedules, seal, sendRecapIfDue, tryClaim, writeAtomic } from './relay.mjs'
 
 const CURSOR = path.join(DIR, 'cursor')
 
@@ -39,7 +40,7 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--nearby') {
   const macPub = mac.publicKey.export({ type: 'spki', format: 'der' })
   let session // { key, sas } once a watch said hello
   let busy = false
-  const name = (() => { try { return execFileSync('scutil', ['--get', 'ComputerName'], { encoding: 'utf8' }).trim() } catch { return 'Mac' } })()
+  const name = computerName()
   const body = req => new Promise((resolve, reject) => {
     let d = ''
     req.on('data', c => { d += c; if (d.length > 64 * 1024) { req.destroy(); reject(new Error('too big')) } })
@@ -76,7 +77,7 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--nearby') {
         const own = p.moves === true ? await reachable(ownRelay()) : null
         const topicURL = own ? `${own}${p.topic.slice(RELAY.length)}` : p.topic
         fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
-        fs.writeFileSync(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), { mode: 0o600 })
+        writeAtomic(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), 0o600)
         res.writeHead(200, { 'content-type': 'text/plain' }).end(seal(own ? { ack: p.n, relay: own } : { ack: p.n }, key))
         console.log(`  Paired${own ? `, through your own relay (${own})` : ''}. Running Claude Code sessions pick this up automatically.\n\n  Next: handoff start\n`)
         setTimeout(() => process.exit(0), 500)
@@ -89,8 +90,12 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--nearby') {
   })
   await new Promise(r => server.listen(Number(process.env.CLAUDE_WATCH_NOTES_NEARBY_PORT) || 0, '0.0.0.0', r))
   const port = server.address().port
-  // macOS's own Bonjour tool; it keeps announcing until we exit.
-  const dnssd = process.env.CLAUDE_WATCH_NOTES_NO_BONJOUR ? null : spawn('dns-sd', ['-R', name, '_handoff._tcp', 'local', String(port), 'v=1'], { stdio: 'ignore' })
+  // Bonjour: dns-sd on macOS (and Windows with Bonjour installed), Avahi on Linux. It keeps announcing until we exit.
+  const [bonjour, ...bonjourArgs] = which('dns-sd') ? ['dns-sd', '-R', name, '_handoff._tcp', 'local', String(port), 'v=1']
+    : which('avahi-publish-service') ? ['avahi-publish-service', name, '_handoff._tcp', String(port), 'v=1'] : [null]
+  if (!bonjour && !process.env.CLAUDE_WATCH_NOTES_NO_BONJOUR) console.error('  No Bonjour here (dns-sd, or avahi-publish-service on Linux), so the watch can\'t find this computer. Use handoff pair CODE instead.')
+  const dnssd = process.env.CLAUDE_WATCH_NOTES_NO_BONJOUR || !bonjour ? null : spawn(bonjour, bonjourArgs, { stdio: 'ignore', windowsHide: true })
+  dnssd?.on('error', () => {})
   process.on('exit', () => dnssd?.kill())
   console.log(`\n  Pairing nearby (experimental) as "${name}", port ${port}.\n\n` +
     '  On the watch: open Hand-Off, tap "Find my Mac", and pick this Mac. Both will show a number.\n  Waiting up to 10 minutes…\n')
@@ -116,7 +121,7 @@ function lobbySession(shared, watchPub, macPub) {
 if (process.argv[2] === 'pair' && process.argv[3] === '--lobby') {
   const readline = await import('node:readline')
   const { execFileSync, spawn } = await import('node:child_process')
-  const name = (() => { try { return execFileSync('scutil', ['--get', 'ComputerName'], { encoding: 'utf8' }).trim() } catch { return 'Mac' } })()
+  const name = computerName()
   let ip = process.env.CLAUDE_WATCH_NOTES_LOBBY_IP
   if (!ip) try { ip = (await (await fetch(LOBBY_IP, { signal: AbortSignal.timeout(10_000) })).text()).trim() } catch {}
   const lobby = ip && /^[\d.:a-f]{3,45}$/i.test(ip) ? lobbyURL(ip) : null
@@ -201,7 +206,7 @@ if (process.argv[2] === 'pair' && process.argv[3] === '--lobby') {
               const topicURL = own ? `${own}${p.topic.slice(RELAY.length)}` : p.topic
               if (!await send({ ack: picked.id, box: seal(own ? { ack: p.n, relay: own } : { ack: p.n }, picked.key) })) { say("  Couldn't answer the watch. Try again."); continue }
               fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
-              fs.writeFileSync(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), { mode: 0o600 })
+              writeAtomic(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), 0o600)
               say(`  Paired${own ? `, through your own relay (${own})` : ''}. Running Claude Code sessions pick this up automatically.\n\n  Next: handoff start\n`)
               return done(0)
             }
@@ -255,7 +260,7 @@ if (process.argv[2] === 'pair') {
         process.exit(1)
       }
       fs.mkdirSync(DIR, { recursive: true, mode: 0o700 })
-      fs.writeFileSync(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), { mode: 0o600 })
+      writeAtomic(CONFIG, JSON.stringify({ topicURL, key: p.key }, null, 2), 0o600)
       console.log(`  Paired${own ? `, through your own relay (${own})` : ''}. Running Claude Code sessions pick this up automatically.\n\n  Next: handoff start\n`)
       if (ownRelay() && !own) console.log(p.moves === true
         ? `  Your own relay (${ownRelay()}) didn't answer, so this pairing uses ntfy.sh. Check it with: handoff relay status\n`
@@ -338,9 +343,8 @@ const TOOLS = [
   },
 ]
 
-const allNotes = () => fs.readdirSync(NOTES).filter(f => f.endsWith('.json'))
-  .map(f => { try { return JSON.parse(fs.readFileSync(path.join(NOTES, f), 'utf8')) } catch { return null } })
-  .filter(Boolean).sort((a, b) => String(a.at).localeCompare(String(b.at)))
+// Cached in relay.mjs: a note's file is read again only when it changes (see readNotes).
+const allNotes = () => readNotes().sort((a, b) => String(a.at).localeCompare(String(b.at)))
 
 function push(note) {
   const low = lowBattery()
@@ -399,10 +403,17 @@ function sendDone(summary, suggestion, noteId) {
   const msg = a => ({ a, ...(suggestion && { s: suggestion }), note: noteId, chat: NAME, ts: new Date().toISOString() })
   let a = summary
   while (a && Buffer.byteLength(JSON.stringify(msg(a))) > BACK_JSON_MAX) a = a.slice(0, Math.floor(a.length * 0.9)).trimEnd() + '…'
-  return postBack('s', msg(a))
+  return deliver('s', msg(a))
 }
 // Screenshots go on "<topic>-i". At this size the relay keeps each as an attachment (about 3 hours).
-const sendImage = (img, noteId) => postBack('i', { i: img.toString('base64'), note: noteId, chat: NAME, ts: new Date().toISOString() }, 60_000)
+const sendImage = (img, noteId) => deliver('i', { i: img.toString('base64'), note: noteId, chat: NAME, ts: new Date().toISOString() }, 60_000)
+// Sends it now, or if the relay can't be reached, keeps it in the outbox for the next sweep (in any Handoff
+// process) to send. 'sent', 'queued', or false if it couldn't even be queued.
+async function deliver(suffix, obj, timeout) {
+  if (await postBack(suffix, obj, timeout)) return 'sent'
+  try { queueBack(suffix, obj); log('queued for the watch', suffix, obj.note ?? ''); return 'queued' } catch { return false }
+}
+const sendQueued = (suffix, obj) => postBack(suffix, obj, suffix === 'i' ? 60_000 : 20_000)
 
 // Claude makes the screenshot (this server runs nothing); we only check it's a small PNG, JPEG, or a
 // clip: an MP4 (or .mov) or a GIF. A clip may be any size for watches that say so (note.anySize,
@@ -486,7 +497,10 @@ function stopped(v) {
 // `handoff host` chat is opened by the host.) Its tab is the one on our terminal, found up the
 // process tree: the controlling terminal of `handoff start`.
 async function opened(v) {
-  if (v.open !== NAME || !(Date.now() - Date.parse(v.ts) < 5 * 60_000) || process.platform !== 'darwin') return
+  if (v.open !== NAME || !(Date.now() - Date.parse(v.ts) < 5 * 60_000)) return
+  if (process.platform === 'win32') return openedWindows()
+  if (process.platform === 'linux') return openedLinux()
+  if (process.platform !== 'darwin') return
   const { execFileSync } = await import('node:child_process')
   let tty = process.env.CLAUDE_WATCH_NOTES_TTY || null // tests
   for (let pid = process.pid, i = 0; pid > 1 && i < 20 && !tty; i++) {
@@ -531,6 +545,45 @@ if application "iTerm2" is running then
 end if
 return ""`
   try { log('watch: open', execFileSync(process.env.CLAUDE_WATCH_NOTES_OSASCRIPT || 'osascript', ['-e', script], { encoding: 'utf8', timeout: 10_000 }).trim() || `(no window on ${tty})`) } catch (e) { log('watch: open failed', e.message) }
+}
+
+// Windows: the first process up our tree that owns a window (the console, or Windows Terminal), brought
+// to the front. Windows only lets a background process do that after a key event, hence the Alt tap.
+async function openedWindows() {
+  const { execFileSync } = await import('node:child_process')
+  const ps = `$p = ${process.pid}
+Add-Type -Name W -Namespace Handoff -MemberDefinition '
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+[DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+[DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);'
+for ($i = 0; $i -lt 20 -and $p; $i++) {
+  $proc = Get-Process -Id $p -ErrorAction SilentlyContinue
+  if ($proc -and $proc.MainWindowHandle -ne 0) {
+    $h = $proc.MainWindowHandle
+    if ([Handoff.W]::IsIconic($h)) { [void][Handoff.W]::ShowWindow($h, 9) }
+    [Handoff.W]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero); [Handoff.W]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    [void][Handoff.W]::SetForegroundWindow($h); $proc.ProcessName; exit
+  }
+  $p = (Get-CimInstance Win32_Process -Filter "ProcessId=$p").ParentProcessId
+}`
+  try { log('watch: open', execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', timeout: 20_000, windowsHide: true }).trim() || '(no window found)') }
+  catch (e) { log('watch: open failed', e.message) }
+}
+
+// Linux (X11, with xdotool installed): the window of the first process up our tree that has one, usually
+// the terminal emulator, activated. Wayland doesn't let one program raise another's window, so there it's logged.
+async function openedLinux() {
+  const { execFileSync } = await import('node:child_process')
+  if (!process.env.DISPLAY || !which('xdotool')) return log('watch: open needs X11 and xdotool')
+  for (let pid = process.pid, i = 0; pid > 1 && i < 20; i++) {
+    try {
+      const win = execFileSync('xdotool', ['search', '--pid', String(pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim().split('\n').pop()
+      if (win) { execFileSync('xdotool', ['windowactivate', win], { stdio: 'ignore' }); return log('watch: open', `window ${win}`) }
+    } catch {}
+    try { pid = Number(fs.readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ')[1]) } catch { break }
+  }
+  log('watch: open, but no window found')
 }
 
 // watch_ask: posts the question with the permission prompts on "<topic>-p" and waits for the tap
@@ -610,6 +663,7 @@ async function quit() {
 
 async function callTool(name, args = {}) {
   if (name === 'watch_inbox') {
+    flushOutbox(sendQueued).catch(() => {}) // /loop sessions don't sweep: send what's waiting for the watch now
     const pending = allNotes().filter(n => n.status !== 'done')
     return pending.length
       ? pending.map(n => `note_id=${n.id} at=${n.at}${n.to ? ` to=${n.to}` : ''}\n${n.text}`).join('\n\n---\n\n')
@@ -629,11 +683,12 @@ async function callTool(name, args = {}) {
     if (n.source === 'email') return `Marked ${n.id} done. \`handoff mail\` will email the summary back.`
     const said = [`Marked ${n.id} done.`]
     const summary = String(args.summary ?? '').trim()
-    if (summary || suggestion) said.push(await sendDone(summary, suggestion, n.id)
-      ? `${summary ? (suggestion ? 'Summary and suggestion' : 'Summary') : 'Suggestion'} sent to the watch.` : "The summary couldn't be sent to the watch (relay unreachable).")
+    const how = r => r === 'sent' ? 'sent to the watch.' : r === 'queued'
+      ? 'not sent yet: the relay is unreachable right now. Handoff keeps it and sends it as soon as it can (no need to retry).'
+      : "couldn't be sent to the watch (relay unreachable)."
+    if (summary || suggestion) said.push(`${summary ? (suggestion ? 'Summary and suggestion' : 'Summary') : 'Suggestion'} ${how(await sendDone(summary, suggestion, n.id))}`)
     if (args.image && n.shots === false) said.push('Screenshots are off on the watch, so the image wasn\'t sent.')
-    if (image) said.push(await sendImage(image, n.id)
-      ? 'Screenshot sent to the watch.' : "The screenshot couldn't be sent to the watch (relay unreachable).")
+    if (image) said.push(`Screenshot ${how(await sendImage(image, n.id))}`)
     return said.join(' ')
   }
   if (name === 'watch_ask') return ask(args)
@@ -681,6 +736,7 @@ process.stdin.on('data', chunk => {
   }
 })
 process.stdin.on('end', quit)
+keepRunning(log)
 process.on('SIGTERM', quit)
 process.on('SIGINT', quit)
 
@@ -698,11 +754,12 @@ function sweep() {
   sendRecapIfDue(r => postBack('s', { ...r, ts: new Date().toISOString() }))
   housekeeping()
   warnLowBattery()
+  flushOutbox(sendQueued).then(k => k && log('sent', k, 'queued message(s) to the watch'))
   for (const n of allNotes()) {
     if (n.status === 'done') continue
     const c = currentClaim(n.id)
     if (!c) claimAndPush(n)
-    else if (!alive(c.pid)) log(reclaim(n, claimAndPush, forMe), n.id, 'from session', c.pid) // its process died before finishing it
+    else if (claimLost(c)) log(reclaim(n, claimAndPush, forMe), n.id, 'from session', c.pid) // its process died (or its lease ran out) before finishing it
     else if (!c.channel && c.age > LEGACY_GRACE_MS) {
       log('rescuing', n.id, 'from session', c.pid)
       claimAndPush(n, c.gen + 1)
@@ -714,7 +771,8 @@ setInterval(sweep, Number(process.env.CLAUDE_WATCH_NOTES_SWEEP_MS) || 30_000)
 function claimAndPush(n, gen = 0) {
   if (!forMe(n) || !tryClaim(n.id, gen)) return
   n = { ...n, status: 'sent' }
-  writeAtomic(noteFile(n.id), JSON.stringify(n, null, 2))
+  // It's ours now (the claim decides that), so it's pushed even if saving its status fails.
+  try { writeAtomic(noteFile(n.id), JSON.stringify(n, null, 2)) } catch (e) { log('saving', n.id, e.message) }
   push(n)
   beatSoon() // now working on it
 }
@@ -751,7 +809,7 @@ async function subscribe() {
       for await (const ev of events(`${cfg.topicURL}/json?since=${encodeURIComponent(since)}`, current.signal)) {
         delay = 1000
         await receive(ev, key)
-        if (ev.event === 'message') fs.writeFileSync(CURSOR, `${cfg.topicURL} ${ev.id}`)
+        if (ev.event === 'message') writeAtomic(CURSOR, `${cfg.topicURL} ${ev.id}`)
       }
     } catch (e) {
       if (current.signal.aborted) { log('pairing changed, reconnecting'); delay = 500; continue }

@@ -71,10 +71,11 @@ data class Approval(val id: String, val tool: String, val what: String, val inpu
                     val options: List<String>? = null)
 
 /** A screenshot (or GIF) Claude sent. The picture is a file (Store.shotFile); the newest few are kept, saved ones until deleted. */
-data class Shot(val id: String, val chat: String? = null, val saved: Boolean = false, val at: Long = System.currentTimeMillis()) {
-    fun json(): JSONObject = JSONObject().put("id", id).put("chat", chat).put("saved", saved).put("at", at)
+data class Shot(val id: String, val chat: String? = null, val saved: Boolean = false, val at: Long = System.currentTimeMillis(),
+                val note: String? = null) { // the note it's for, whose summary is shown under it
+    fun json(): JSONObject = JSONObject().put("id", id).put("chat", chat).put("saved", saved).put("at", at).put("note", note)
     companion object {
-        fun from(o: JSONObject) = Shot(o.getString("id"), o.optStringOrNull("chat"), o.optBoolean("saved"), o.optLong("at"))
+        fun from(o: JSONObject) = Shot(o.getString("id"), o.optStringOrNull("chat"), o.optBoolean("saved"), o.optLong("at"), o.optStringOrNull("note"))
     }
 }
 
@@ -659,7 +660,7 @@ object Store {
             }
             val bytes = body?.optStringOrNull("i")?.let { runCatching { java.util.Base64.getDecoder().decode(it) }.getOrNull() } ?: continue
             if (!Picture.isImage(bytes) && !Picture.isVideo(bytes)) continue
-            val shot = Shot(ev.id, body.optStringOrNull("chat"))
+            val shot = Shot(ev.id, body.optStringOrNull("chat"), note = body.optStringOrNull("note"))
             if (runCatching { kotlinx.coroutines.withContext(Dispatchers.IO) { shotFile(shot.id).writeBytes(bytes) } }.isSuccess) got += shot
         }
         if (pairing?.topicURL != p.topicURL) return
@@ -669,6 +670,9 @@ object Store {
 
     /** Save: keeps a shot until you delete it, however many new ones come. */
     fun toggleSave(id: String) = updateShots(shots.map { if (it.id == id) it.copy(saved = !it.saved) else it })
+
+    /** Claude's summary of the note a screenshot is for, once it has come. */
+    fun summary(shot: Shot): String? = shot.note?.let { id -> notes.firstOrNull { it.id == id }?.answer }
 
     fun deleteShot(id: String) {
         shotFile(id).delete()

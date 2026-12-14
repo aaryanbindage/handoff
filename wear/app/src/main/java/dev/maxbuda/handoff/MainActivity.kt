@@ -453,6 +453,7 @@ fun IdeasScreen(nav: NavHostController, jot: Boolean, jotHandled: () -> Unit) {
             item(key = "shot" + shot.id) {
                 PictureView(shot.id, Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { nav.navigate("shot/${Uri.encode(shot.id)}") })
             }
+            Store.summary(shot)?.let { item(key = "summary" + shot.id) { Text(it, style = MaterialTheme.typography.bodySmall, color = Color.Gray) } }
             if (Store.shots.size > 1) item { Item(stringResource(R.string.all_screenshots, Store.shots.size), Icons.Default.Collections) { nav.navigate("gallery") } }
         }
 
@@ -753,6 +754,7 @@ fun ShotScreen(nav: NavHostController, id: String) {
     val tooBig = remember(id) { Store.shotFile(id).length() > Store.sendLimit }
     ListScreen(shot.chat ?: stringResource(R.string.screenshot)) {
         item { PictureView(shot.id, Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { nav.navigate("full/${Uri.encode(id)}") }) }
+        Store.summary(shot)?.let { item { Text(it, style = MaterialTheme.typography.bodySmall, color = Color.Gray) } }
         item {
             Item(stringResource(if (shot.saved) R.string.saved else R.string.save),
                 if (shot.saved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder, tonal = false) { Store.toggleSave(id) }

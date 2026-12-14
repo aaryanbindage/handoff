@@ -13,8 +13,8 @@ android {
         applicationId = "dev.maxbuda.handoff"
         minSdk = 33 // Wear OS 4 and newer (Pixel Watch 4 and 5 run Wear OS 6)
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.5"
+        versionCode = 4
+        versionName = "1.5.1"
     }
 
     buildFeatures {
