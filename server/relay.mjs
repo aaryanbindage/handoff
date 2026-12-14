@@ -74,18 +74,53 @@ async function* lines(body, kick) {
 export const NOTES = path.join(DIR, 'notes')
 export const noteFile = id => path.join(NOTES, `${id.replace(/[^\w-]/g, '')}.json`)
 
-export const writeAtomic = (f, data) => {
+export const writeAtomic = (f, data, mode) => {
   const tmp = `${f}.${process.pid}.tmp`
-  fs.writeFileSync(tmp, data)
-  fs.renameSync(tmp, f)
+  fs.writeFileSync(tmp, data, mode === undefined ? undefined : { mode })
+  // Windows won't replace a file that another process has open at that moment (EPERM, EACCES or EBUSY), which
+  // happens when several Handoff processes read the same note: try again for up to a second.
+  for (let i = 0; ; i++) {
+    try { fs.renameSync(tmp, f); break } catch (e) {
+      if (process.platform !== 'win32' || i >= 40 || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) { fs.rmSync(tmp, { force: true }); throw e }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25)
+    }
+  }
 }
 
 // Claim markers are generations: <id>.claim, then <id>.claim.1, .2… when a note is rescued.
 // Each is created with O_EXCL, so exactly one process wins each generation.
 const claimFile = (id, gen) => noteFile(id).replace(/\.json$/, gen ? `.claim.${gen}` : '.claim')
 
+const held = new Set() // ids this process has claimed: the claims renewClaims keeps fresh
 export function tryClaim(id, gen = 0) {
-  try { fs.writeFileSync(claimFile(id, gen), `${process.pid} channel`, { flag: 'wx' }); return true } catch { return false }
+  try { fs.writeFileSync(claimFile(id, gen), `${process.pid} channel`, { flag: 'wx' }); held.add(id); return true } catch { return false }
+}
+
+// ---------- reading notes ----------
+// Every sweep (each chat's, the host's) looks at every note, and notes are kept for good: after a year that's
+// thousands of files read and parsed every 30 seconds, in every Handoff process. So each note is kept here and
+// read again only when its file changes (mtime or size), and a done note, which doesn't change again, isn't even
+// looked at again. Callers get copies, so changing one can't change the cache.
+const noteCache = new Map() // file name -> { mtimeMs, size, note }
+export function readNotes() {
+  let names
+  try { names = fs.readdirSync(NOTES).filter(f => f.endsWith('.json')) } catch { return [] }
+  if (noteCache.size > names.length) { const now = new Set(names); for (const k of noteCache.keys()) if (!now.has(k)) noteCache.delete(k) }
+  const out = []
+  for (const f of names) {
+    let c = noteCache.get(f)
+    if (!c || c.note.status !== 'done') {
+      try {
+        const st = fs.statSync(path.join(NOTES, f))
+        if (!c || st.mtimeMs !== c.mtimeMs || st.size !== c.size) {
+          c = { mtimeMs: st.mtimeMs, size: st.size, note: JSON.parse(fs.readFileSync(path.join(NOTES, f), 'utf8')) }
+          noteCache.set(f, c)
+        }
+      } catch { noteCache.delete(f); continue } // gone, or half-written: next time
+    }
+    out.push({ ...c.note })
+  }
+  return out
 }
 
 export function currentClaim(id) {
@@ -107,7 +142,33 @@ export const alive = pid => { try { process.kill(pid, 0); return true } catch (e
 export const RESCUE_MS = 2 * 3_600_000
 const orphanClaim = n => {
   const c = n.status === 'done' ? null : currentClaim(n.id)
-  return c && !alive(c.pid) ? c : null
+  return c && claimLost(c) ? c : null
+}
+
+// ---------- claim leases ----------
+// "Its process died" used to mean only `!alive(pid)`. But a crashed chat's PID can be reused by an unrelated
+// program (quickly, on Windows), and then its note looked taken forever. So each Handoff process also renews
+// the claims it holds (touches them) on every sweep, and a claim not renewed for LEASE_MS is lost too.
+// Sleep is the catch: after the computer wakes, every claim looks old until its owner's next sweep. So a claim
+// only counts as expired if *this* process has itself been running without a gap for LEASE_MS: on the same
+// computer, a live owner had that long to renew it.
+const LEASE_MS = () => Number(process.env.CLAUDE_WATCH_NOTES_LEASE_MS) || 10 * 60_000
+const GAP_MS = 90_000 // sweeps run every 30s; a longer gap means the computer slept (or this process was stopped)
+let lastTick = Date.now(), awakeSince = Date.now()
+function tick(now = Date.now()) {
+  if (now - lastTick > Math.max(GAP_MS, LEASE_MS() / 4)) awakeSince = now
+  lastTick = now
+}
+export const claimLost = c => !alive(c.pid) || (c.age > LEASE_MS() && Date.now() - awakeSince > LEASE_MS())
+export function renewClaims() {
+  const now = new Date()
+  for (const id of held) {
+    try {
+      const c = currentClaim(id)
+      if (c?.pid !== process.pid || JSON.parse(fs.readFileSync(noteFile(id), 'utf8')).status === 'done') { held.delete(id); continue }
+      fs.utimesSync(claimFile(id, c.gen), now, now)
+    } catch { held.delete(id) }
+  }
 }
 // For a note whose claim's process died: hands a recent one to take(note, gen) flagged as rescued,
 // or closes an old one (if mine(n)). Returns 'rescued', 'expired', or null (not orphaned).
@@ -264,9 +325,61 @@ async function retryAll(key) {
 
 // The chores both kinds of sweep (a chat's and handoff host's) do every time.
 export function housekeeping() {
+  tick()
+  renewClaims()
   const cfg = readConfig()
   if (cfg) retryDownloads(Buffer.from(cfg.key, 'base64'))
   pruneFiles()
+}
+
+// ---------- outbox ----------
+// What goes back to the watch (a summary, a screenshot) used to be lost if the relay was unreachable at that
+// moment. Now it waits in OUTBOX and every sweep, in any Handoff process, tries again, oldest first, for up to
+// 12 hours (the relay keeps messages that long anyway). A lock file (O_EXCL) stops two processes sending the
+// same one; a lock older than 2 minutes was left by a process that died mid-send.
+export const OUTBOX = path.join(DIR, 'outbox')
+const OUTBOX_KEEP_MS = 12 * 3_600_000
+export function queueBack(suffix, obj) {
+  fs.mkdirSync(OUTBOX, { recursive: true, mode: 0o700 })
+  const f = path.join(OUTBOX, `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.json`)
+  writeAtomic(f, JSON.stringify({ suffix, obj, at: Date.now() }), 0o600)
+  return f
+}
+let flushing = null
+// send(suffix, obj) resolves true once the relay has it.
+export const flushOutbox = send => (flushing ??= flushAll(send).finally(() => { flushing = null }))
+async function flushAll(send) {
+  let names = []
+  try { names = fs.readdirSync(OUTBOX).filter(f => f.endsWith('.json')).sort() } catch { return 0 }
+  let sent = 0
+  for (const name of names) {
+    const f = path.join(OUTBOX, name), lock = `${f}.lock`
+    try {
+      try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx' }) } catch {
+        if (Date.now() - fs.statSync(lock).mtimeMs < 120_000) continue // someone else is sending it
+        fs.writeFileSync(lock, String(process.pid))
+      }
+      let item = null
+      try { item = JSON.parse(fs.readFileSync(f, 'utf8')) } catch {}
+      if (!item || Date.now() - item.at > OUTBOX_KEEP_MS) fs.rmSync(f, { force: true })
+      else if (await send(item.suffix, item.obj)) { fs.rmSync(f, { force: true }); sent++ }
+      else { fs.rmSync(lock, { force: true }); break } // still unreachable: the rest wait too, in order
+      fs.rmSync(lock, { force: true })
+    } catch { try { fs.rmSync(lock, { force: true }) } catch {} }
+  }
+  return sent
+}
+export const outboxCount = () => { try { return fs.readdirSync(OUTBOX).filter(f => f.endsWith('.json')).length } catch { return 0 } }
+
+// ---------- logs ----------
+// Logs that grow without end (a host running for months) are moved to NAME.1 past 5 MB; one old copy is kept.
+const LOG_MAX = () => Number(process.env.CLAUDE_WATCH_NOTES_LOG_MAX) || 5 * 1024 * 1024
+export function rotateLog(file) {
+  try { if (fs.statSync(file).size > LOG_MAX()) fs.renameSync(file, `${file}.1`) } catch {}
+}
+export function appendLog(file, text) {
+  rotateLog(file)
+  fs.appendFileSync(file, text)
 }
 
 export const FILES = path.join(DIR, 'files')
@@ -304,6 +417,15 @@ export function savePhoto(p) {
   if (process.env.CLAUDE_WATCH_NOTES_NO_PHOTOS) return marker // tests
   const bytes = Buffer.from(p.photo, 'base64')
   const ext = mediaKind(bytes) ?? 'jpg'
+  // Not a Mac, so no Photos: the picture goes in Pictures/Handoff instead.
+  if (process.platform !== 'darwin') {
+    const dir = path.join(os.homedir(), 'Pictures', 'Handoff')
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, `${new Date(Date.parse(p.ts)).toISOString().replace(/[:.]/g, '-')}-${name.slice(0, 8)}.${ext}`), bytes, { flag: 'wx' })
+    } catch (e) { if (e.code !== 'EEXIST') console.error(`handoff: couldn't save a picture to ${dir}: ${e.message}`) }
+    return marker
+  }
   // Photos copies it into its library, so the file only has to last until the import is done.
   const file = path.join(os.tmpdir(), `handoff-${name}.${ext}`)
   try { fs.writeFileSync(file, bytes, { mode: 0o600 }) } catch { return null }
@@ -327,11 +449,7 @@ const dayOf = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0
 export function recap(now = new Date()) {
   const day = dayOf(now)
   const chats = {}
-  let files = []
-  try { files = fs.readdirSync(NOTES).filter(f => f.endsWith('.json')) } catch {}
-  for (const f of files) {
-    let n
-    try { n = JSON.parse(fs.readFileSync(path.join(NOTES, f), 'utf8')) } catch { continue }
+  for (const n of readNotes()) {
     if (n.status !== 'done' || n.source === 'email' || !n.doneAt || dayOf(new Date(n.doneAt)) !== day) continue
     ;(chats[n.chat || n.to || 'Claude'] ??= []).push({ t: n.text.split('\n')[0].slice(0, 80), at: n.doneAt })
   }
@@ -342,6 +460,7 @@ export function recap(now = new Date()) {
 /// Sends today's recap once, after the recap hour, if anything got done. `post` sends it to the watch.
 export async function sendRecapIfDue(post, now = new Date()) {
   if (now.getHours() < RECAP_HOUR()) return false
+  if (fs.existsSync(path.join(DIR, `recap-${dayOf(now)}`))) return false // sent already: don't even look at the notes
   const r = recap(now)
   if (!r.lines.length) return false
   const marker = path.join(DIR, `recap-${r.recap}`)
@@ -402,4 +521,21 @@ export function runDueSchedules(now = new Date()) {
     try { fs.writeFileSync(noteFile(note.id), JSON.stringify(note, null, 2), { flag: 'wx' }); made.push(note) } catch {} // made already
   }
   return made
+}
+
+// ---------- staying up ----------
+// A chat's Handoff server and `handoff host` run for hours. One unexpected error in a background chore (a file
+// another program has locked, a full disk, a relay answering nonsense) used to end the process, and with it the
+// chat's connection to the watch. Now it's logged and the process carries on; the next sweep tries again.
+// Errors repeating in a tight loop (over 50 a minute) still end it, so a real fault isn't hidden forever.
+export function keepRunning(log) {
+  let recent = []
+  const handler = kind => e => {
+    const now = Date.now()
+    recent = recent.filter(t => now - t < 60_000).concat(now)
+    log(`unexpected ${kind} (carrying on):`, e?.stack || String(e))
+    if (recent.length > 50) { log('too many errors in a minute; stopping'); process.exit(1) }
+  }
+  process.on('uncaughtException', handler('error'))
+  process.on('unhandledRejection', handler('rejection'))
 }

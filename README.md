@@ -70,6 +70,32 @@ When Claude reaches a choice only you can make, it can **ask you** on the watch:
 
 When you get home, the work is done. Claude calls `watch_note_done` with a summary for each note; the summaries are in `~/.claude-watch-notes/notes/`. Notes that arrive while no session is running are handed to the next session that starts, exactly once even with several sessions open.
 
+## Linux and Windows
+
+The watch app is the same, and the `handoff` command runs on Linux and Windows too (Node.js 20 or newer, and
+[Claude Code](https://code.claude.com/docs/en/setup)). Install, pair, `handoff start`, `handoff host` and
+`/loop 5m /handoff:inbox` work as above. What's different:
+
+- **Staying awake:** while a chat runs, Handoff keeps the computer from sleeping on its own (`systemd-inhibit` on
+  Linux, where it's allowed; the Windows power settings API on Windows). Closing a laptop's lid still sleeps it.
+  On a Windows laptop, [LidWake](https://github.com/aaryanbindage/Lidwake#windows) keeps it working with the lid closed.
+- **Windows:** `claude` can be the native `claude.exe` or npm's `claude.cmd`; Handoff finds either.
+- **Terminal windows** for `handoff host` chats (the live log, and **Open on computer**) open in your desktop's
+  terminal on Linux and a console window on Windows. On a Linux machine with no desktop, Handoff prints the
+  command to run instead.
+- **Open on computer** for a `handoff start` chat brings its window to the front: the console or Windows Terminal
+  on Windows, and on Linux the terminal's window with X11 and `xdotool` installed (Wayland doesn't allow it).
+- **Your own relay:** `handoff relay setup` works the same (install [zrok](https://docs.zrok.io/docs/guides/install/)
+  first). It runs as a systemd user service on Linux (to keep it up while you're logged out: `loginctl enable-linger`),
+  and on Windows as a hidden program started at login.
+- **Transcribing recordings:** install `ffmpeg` and whisper.cpp's `whisper-cli` so they're on your PATH (on Windows:
+  `winget install ffmpeg`, and `whisper-cli.exe` from whisper-bin-x64.zip in
+  [whisper.cpp's releases](https://github.com/ggml-org/whisper.cpp/releases)). Handoff then downloads the speech
+  model itself, or run `handoff extras install whisper`.
+- **Save to Photos** puts the picture in `~/Pictures/Handoff` (on Windows, your Pictures folder).
+- **macOS only:** email (`handoff mail`, which uses the Mail app) and the [Mac extras](#mac-extras) (screen control,
+  Deskhand, the fake lock screen and LidWake).
+
 ## Mac extras
 
 Optional, off unless you install them: let the chats Handoff opens use your Mac's screen while you're
@@ -117,6 +143,13 @@ Setup starts the relay on your Mac (and again at every login), and zrok gives it
 - `handoff relay status` checks it, and `handoff relay off` goes back to ntfy.sh (pair again afterwards).
 
 ## Notes
+
+- **Something not working?** Run `handoff doctor`. It checks pairing, the relay, Claude Code, staying awake,
+  your own relay and transcription on this computer, and says how to fix anything that's wrong.
+- **Nothing gets lost when the relay is down.** If a summary or screenshot can't reach the relay when Claude
+  finishes, it waits in `~/.claude-watch-notes/outbox` and is sent as soon as any Handoff process can (for up to
+  12 hours). A chat that crashes mid-note gives its note back: the next `handoff start` or `host` picks it up,
+  flagged so Claude checks what was already done.
 
 - ntfy.sh keeps messages for about 12 hours. The server saves them to disk as soon as they arrive, so this only matters if no Claude session is running for that whole time.
 - ntfy turns messages of 4 KB or more into file attachments, which ntfy.sh keeps for only about 3 hours. The server handles those, but a very long note (roughly 2,900+ characters) needs a session running within that window.

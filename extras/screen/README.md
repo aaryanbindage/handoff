@@ -24,4 +24,10 @@ asks, and to stop at sign-in prompts, but that's an instruction, not a lock. Tur
 
 - `server.mjs`: the MCP server (tools `mcp__screen__screen_screenshot`, `_click`, `_move`, `_drag`, `_scroll`, `_type`, `_key`).
   Coordinates are in the pixels of the last screenshot (the main display, at most 1440 wide).
-- `screenctl.swift`: the mouse and keyboard (CoreGraphics events), compiled on your Mac with `swiftc`.
+- `screenctl.swift`: the mouse and keyboard (CoreGraphics events), and screenshots, compiled on your Mac with `swiftc`.
+
+Screenshots take one quick step: `screenctl shot` captures the display with ScreenCaptureKit already at the size
+Claude gets and encodes the JPEG in memory (macOS 14 or later). Before, it took four processes and a round trip
+through a multi-megabyte PNG on disk, about 300 ms of image work for each look; now that part takes a few
+milliseconds. If you turned screen control on before this, run `handoff extras install screen` again to rebuild
+screenctl; until then (and on macOS 13) the old way is used.

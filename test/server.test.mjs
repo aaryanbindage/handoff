@@ -9,11 +9,14 @@ import path from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { startMock } from './mock-ntfy.mjs'
 import { startRelay } from '../server/relay-server.mjs'
+import { fileURLToPath } from 'node:url'
 
 // Never set up transcription (a 466 MB download) for the throwaway Macs these tests make.
 process.env.CLAUDE_WATCH_NOTES_NO_WHISPER = '1'
 
-const SERVER = new URL('../server/handoff.mjs', import.meta.url).pathname
+const SERVER = fileURLToPath(new URL('../server/handoff.mjs', import.meta.url))
+// Some features are macOS-only (Terminal, Mail, screen control), and some tests use POSIX shell scripts.
+const MAC = process.platform === 'darwin', WIN = process.platform === 'win32'
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 // ---- the watch side, mirroring App.swift (CryptoKit AES.GCM combined, base64) ----
@@ -436,7 +439,7 @@ describe('approvals from the watch (permission relay)', () => {
     await s.stop()
   })
 
-  test('Open on computer brings this chat\'s Terminal window to the front', async () => {
+  test('Open on computer brings this chat\'s Terminal window to the front', { skip: !MAC && 'macOS only' }, async () => {
     const dir = tmpDir(); const cfg = pairDir(dir)
     const calls = path.join(dir, 'osascript.log'), fake = path.join(dir, 'osascript')
     fs.writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$2" >> '${calls}'\necho Terminal\n`, { mode: 0o755 })
@@ -452,6 +455,68 @@ describe('approvals from the watch (permission relay)', () => {
     const script = fs.readFileSync(calls, 'utf8')
     assert.equal(script.match(/tell application "Terminal"/g).length, 1) // once: only for this chat
     assert.match(script, /tty of t is "\/dev\/ttys042"/)
+    await s.stop()
+  })
+
+  test('Open on computer off macOS looks for this chat\'s window (console on Windows, xdotool on Linux)', { skip: MAC && 'macOS has its own test' }, async () => {
+    const dir = tmpDir(); const cfg = pairDir(dir)
+    const s = startServer(dir, { env: { CLAUDE_WATCH_NOTES_NAME: 'website', DISPLAY: '' } })
+    await s.ready
+    await connected(`${cfg.topic}-v`)
+    await post(`${cfg.topicURL}-v`, seal({ open: 'website', ts: new Date().toISOString() }, cfg.key))
+    const end = Date.now() + 20_000
+    while (!/watch: open/.test(s.stderr) && Date.now() < end) await sleep(100)
+    assert.match(s.stderr, WIN ? /watch: open( failed)? / : /watch: open needs X11 and xdotool/)
+    await s.stop()
+  })
+
+  test('a summary the relay can\'t take right now waits in the outbox and reaches the watch later, once', async () => {
+    const dir = tmpDir(); const cfg = pairDir(dir)
+    const s = startServer(dir, { env: { CLAUDE_WATCH_NOTES_SWEEP_MS: '200' } })
+    await s.ready
+    await connected(cfg.topic)
+    const n = note('build it')
+    await post(cfg.topicURL, seal(n, cfg.key))
+    await s.waitFor(pushFor(n.id))
+    // The relay goes away (the pairing now points at a port nothing listens on).
+    const good = fs.readFileSync(path.join(dir, 'config.json'), 'utf8')
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ ...JSON.parse(good), topicURL: `http://127.0.0.1:9/${cfg.topic}` }))
+    const r = await s.request('tools/call', { name: 'watch_note_done', arguments: { note_id: n.id, summary: 'built it' } })
+    assert.match(r.result.content[0].text, /not sent yet.*keeps it/)
+    assert.equal(fs.readdirSync(path.join(dir, 'outbox')).filter(f => f.endsWith('.json')).length, 1)
+    fs.writeFileSync(path.join(dir, 'config.json'), good) // it's back
+    const end = Date.now() + 8000
+    let got = []
+    while (Date.now() < end && !(got = mock.messages(`${cfg.topic}-s`).map(ev => openBox(ev.message, cfg.key)).filter(m => m.note === n.id)).length) await sleep(100)
+    assert.equal(got.length, 1)
+    assert.equal(got[0].a, 'built it')
+    await sleep(800)
+    assert.equal(mock.messages(`${cfg.topic}-s`).map(ev => openBox(ev.message, cfg.key)).filter(m => m.note === n.id).length, 1) // sent once
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'outbox')).filter(f => !f.startsWith('.')), [])
+    await s.stop()
+  })
+
+  test('claim leases: a note held by a live process that never renews (a reused PID) is rescued; our own claims stay ours', async () => {
+    const dir = tmpDir(); const cfg = pairDir(dir)
+    const env = { CLAUDE_WATCH_NOTES_SWEEP_MS: '200', CLAUDE_WATCH_NOTES_LEASE_MS: '1500' }
+    const s = startServer(dir, { env })
+    await s.ready
+    await connected(cfg.topic)
+    const mine = note('long job')
+    await post(cfg.topicURL, seal(mine, cfg.key))
+    await s.waitFor(pushFor(mine.id))
+    // Another note, claimed by a "chat" whose PID is now some other live program: this test runner.
+    const stuck = note('stuck')
+    fs.mkdirSync(path.join(dir, 'notes'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'notes', `${stuck.id}.json`), JSON.stringify({ id: stuck.id, text: 'stuck', at: new Date().toISOString(), status: 'sent' }))
+    const claim = path.join(dir, 'notes', `${stuck.id}.claim`)
+    fs.writeFileSync(claim, `${process.pid} channel`)
+    const old = (Date.now() - 60_000) / 1000
+    fs.utimesSync(claim, old, old)
+    const rescued = await s.waitFor(m => m.params?.meta?.note_id === stuck.id, 8000, 'rescue')
+    assert.match(rescued.params.content, /closed before finishing it/)
+    await sleep(2500) // longer than the lease: our own note was renewed, so it isn't rescued from ourselves
+    assert.equal(s.pushes().filter(pushFor(mine.id)).length, 1)
     await s.stop()
   })
 
@@ -793,8 +858,8 @@ describe('sessions, restarts and the network', () => {
 })
 
 describe('host command (new chats from the watch)', () => {
-  const CLI = new URL('../cli/handoff.mjs', import.meta.url).pathname
-  test('host --resume / -r opens a Handoff chat (host or start), picked by name or from the list', async () => {
+  const CLI = fileURLToPath(new URL('../cli/handoff.mjs', import.meta.url))
+  test('host --resume / -r opens a Handoff chat (host or start), picked by name or from the list', { skip: WIN && 'uses a shell-script claude' }, async () => {
     const dir = tmpDir()
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cwn-root-')))
     for (const p of ['a', 'b']) fs.mkdirSync(path.join(root, p))
@@ -848,7 +913,7 @@ describe('host command (new chats from the watch)', () => {
     assert.deepEqual((await announced())[0].chats, ['chat 0', 'chat 1', 'chat 2', 'chat 3', 'chat 4', 'chat 5'])
     h.kill()
   })
-  test('lists projects, opens only listed ones, ignores stale/forged requests, quotes names safely', async () => {
+  test('lists projects, opens only listed ones, ignores stale/forged requests, quotes names safely', { skip: WIN && 'runs the Terminal script with /bin/sh' }, async () => {
     const dir = tmpDir(); const cfg = pairDir(dir)
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cwn-root-')))
     for (const d of ['website', 'app', '.hidden', 'website/src', 'website/src/deep', 'website/node_modules']) fs.mkdirSync(path.join(root, d))
@@ -949,7 +1014,7 @@ describe('host command (new chats from the watch)', () => {
     fs.mkdirSync(path.join(root, 'website'))
     const calls = path.join(dir, 'fake-claude.jsonl')
     const env = { ...process.env, CLAUDE_WATCH_NOTES_DIR: dir, CLAUDE_WATCH_NOTES_RELAY: mock.url, CLAUDE_WATCH_NOTES_HOST_DRYRUN: '1',
-      CLAUDE_WATCH_NOTES_CLAUDE: new URL('./fake-claude.mjs', import.meta.url).pathname, FAKE_CLAUDE_LOG: calls,
+      CLAUDE_WATCH_NOTES_CLAUDE: fileURLToPath(new URL('./fake-claude.mjs', import.meta.url)), FAKE_CLAUDE_LOG: calls,
       CLAUDE_WATCH_NOTES_SWEEP_MS: '200', CLAUDE_WATCH_NOTES_CHANNEL: '1' }
     let h = spawn(process.execPath, [CLI, 'host', root], { env })
     spawned.add(h)
@@ -1007,7 +1072,7 @@ describe('host command (new chats from the watch)', () => {
     await until(() => saved(later.id).status === 'done', 'note after restart')
     const last = ran().at(-1)
     assert.equal(last.args[last.args.indexOf('--resume') + 1], session)
-    assert.ok(JSON.parse(last.args[last.args.indexOf('--mcp-config') + 1]).mcpServers.screen.args[0].endsWith('extras/screen/server.mjs'))
+    assert.ok(JSON.parse(last.args[last.args.indexOf('--mcp-config') + 1]).mcpServers.screen.args[0].endsWith(path.join('extras', 'screen', 'server.mjs')))
     assert.ok(last.args.includes('mcp__screen__screen_click'))
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'host-chats.json'), 'utf8')).web.session, session) // a replayed request didn't start it over
     assert.equal(ran().filter(r => r.prompt.includes(first.id)).length, 1) // nothing re-run after the restart
@@ -1029,8 +1094,8 @@ describe('host command (new chats from the watch)', () => {
   })
 })
 
-describe('mail command (email Claude through the Mail app)', () => {
-  const CLI = new URL('../cli/handoff.mjs', import.meta.url).pathname
+describe('mail command (email Claude through the Mail app)', { skip: WIN && 'Mail is macOS-only; its fake is a script' }, () => {
+  const CLI = fileURLToPath(new URL('../cli/handoff.mjs', import.meta.url))
   let dir, s, mailbox, log, failFile, h, out
   const box = () => JSON.parse(fs.readFileSync(mailbox, 'utf8'))
   const send = m => fs.writeFileSync(mailbox, JSON.stringify({ ...box(), sent: [...box().sent, { to: 'me+claude@gmail.com', at: new Date().toISOString(), ...m }] }))
@@ -1041,7 +1106,7 @@ describe('mail command (email Claude through the Mail app)', () => {
   function startMail(args = []) {
     out = ''
     h = spawn(process.execPath, [CLI, 'mail', ...args], { env: { ...process.env, CLAUDE_WATCH_NOTES_DIR: dir, CLAUDE_WATCH_NOTES_MAIL_MS: '150',
-      CLAUDE_WATCH_NOTES_OSASCRIPT: new URL('./fake-osascript.mjs', import.meta.url).pathname, FAKE_MAIL: mailbox, FAKE_MAIL_LOG: log, FAKE_MAIL_FAIL: failFile } })
+      CLAUDE_WATCH_NOTES_OSASCRIPT: fileURLToPath(new URL('./fake-osascript.mjs', import.meta.url)), FAKE_MAIL: mailbox, FAKE_MAIL_LOG: log, FAKE_MAIL_FAIL: failFile } })
     spawned.add(h)
     h.stdout.on('data', d => { out += d }); h.stderr.on('data', d => { out += d })
     return h
@@ -1111,7 +1176,7 @@ describe('mail command (email Claude through the Mail app)', () => {
     const fresh = tmpDir(), two = path.join(fresh, 'two.json')
     fs.writeFileSync(two, JSON.stringify({ accounts: ['a@gmail.com', 'b@gmail.com', 'me@icloud.com'], sent: [] }))
     const env = { ...process.env, CLAUDE_WATCH_NOTES_DIR: fresh, CLAUDE_WATCH_NOTES_MAIL_MS: '150',
-      CLAUDE_WATCH_NOTES_OSASCRIPT: new URL('./fake-osascript.mjs', import.meta.url).pathname, FAKE_MAIL: two }
+      CLAUDE_WATCH_NOTES_OSASCRIPT: fileURLToPath(new URL('./fake-osascript.mjs', import.meta.url)), FAKE_MAIL: two }
     const run = (args, ms) => new Promise(r => {
       const p = spawn(process.execPath, [CLI, 'mail', ...args], { env })
       spawned.add(p)
@@ -1173,7 +1238,7 @@ describe('pair command', () => {
     assert.equal(await run.exit, 0)
     const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'))
     assert.deepEqual(cfg, { topicURL: w.topic, key: w.key })
-    assert.equal(fs.statSync(path.join(dir, 'config.json')).mode & 0o777, 0o600)
+    if (!WIN) assert.equal(fs.statSync(path.join(dir, 'config.json')).mode & 0o777, 0o600) // Windows has no such modes
   })
 
   test('with your own relay, a watch that can move is told to, and the Mac follows', async () => {
@@ -1273,7 +1338,7 @@ describe('pair command', () => {
 })
 
 describe('inbox and done commands (/handoff:inbox without the plugin running a server)', () => {
-  const CLI = new URL('../cli/handoff.mjs', import.meta.url).pathname
+  const CLI = fileURLToPath(new URL('../cli/handoff.mjs', import.meta.url))
   const run = (args, env) => new Promise(r => {
     const p = spawn(process.execPath, [CLI, ...args], { env })
     spawned.add(p)
@@ -1439,7 +1504,59 @@ describe('pair --nearby (experimental: no code, on the same network)', () => {
   })
 })
 
-describe('screen-control extra (extras/screen)', () => {
+describe('screen-control extra (extras/screen)', { skip: WIN && 'macOS only' }, () => {
+  test('screenshots come from one screenctl shot: the JPEG as is, clicks scaled to points; locked/asleep say why; an old screenctl falls back', async () => {
+    const dir = tmpDir()
+    const ctl = path.join(dir, 'screenctl'), calls = path.join(dir, 'calls'), mode = path.join(dir, 'mode')
+    // Stands in for screenctl: `shot` answers per the mode file (a 2880x1800-point display, shown 1440 wide).
+    fs.writeFileSync(ctl, `#!/bin/sh
+echo "$@" >> '${calls}'
+[ "$1" = locked ] && exit 1
+if [ "$1" = shot ]; then
+  case "$(cat '${mode}')" in
+    ok) printf 'ok 1440 900 2880 1800\\n'; printf 'JPEGBYTES\\377\\330'; exit 0;;
+    locked) echo screen:locked; exit 0;;
+    asleep) echo display:asleep; exit 0;;
+    old) echo 'usage: screenctl check|wake|size|move' >&2; exit 1;;
+  esac
+fi
+exit 0
+`, { mode: 0o755 })
+    fs.mkdirSync(path.join(dir, 'notes'))
+    fs.writeFileSync(path.join(dir, 'notes', 'n.json'), JSON.stringify({ id: 'n', text: 'x' }))
+    const start = () => {
+      const srv = spawn(process.execPath, [fileURLToPath(new URL('../extras/screen/server.mjs', import.meta.url))], { env: { ...process.env, HANDOFF_SCREENCTL: ctl, CLAUDE_WATCH_NOTES_DIR: dir, HANDOFF_NOTE: 'n' } })
+      spawned.add(srv)
+      let buf = '', n = 0
+      const waiting = new Map()
+      srv.stdout.on('data', d => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); waiting.get(m.id)?.(m) } })
+      const ask = (method, params) => new Promise(r => { const id = ++n; waiting.set(id, r); srv.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n') })
+      return { srv, ask, shot: () => ask('tools/call', { name: 'screen_screenshot', arguments: {} }) }
+    }
+    const a = start()
+    fs.writeFileSync(mode, 'ok')
+    const r = await a.shot()
+    assert.equal(r.result.content[0].type, 'image')
+    assert.equal(r.result.content[0].mimeType, 'image/jpeg')
+    assert.deepEqual(Buffer.from(r.result.content[0].data, 'base64'), Buffer.from('JPEGBYTES\xff\xd8', 'latin1')) // bytes untouched
+    assert.equal(r.result.content[1].text, '1440×900')
+    await a.ask('tools/call', { name: 'screen_click', arguments: { x: 720, y: 450 } })
+    assert.match(fs.readFileSync(calls, 'utf8'), /^click 1440 900/m) // pixels of the 1440-wide shot -> points of the 2880-wide display
+    assert.equal(fs.readFileSync(calls, 'utf8').split('\n').filter(l => /^(wake|size)/.test(l)).length, 0) // one process per screenshot
+    fs.writeFileSync(mode, 'locked')
+    assert.match((await a.shot()).result.content[0].text, /The Mac is locked/)
+    fs.writeFileSync(mode, 'asleep')
+    assert.match((await a.shot()).result.content[0].text, /display is off/)
+    a.srv.kill()
+    // A screenctl compiled before `shot` existed: the old way (wake, size, then screencapture) is used instead.
+    fs.writeFileSync(calls, '')
+    fs.writeFileSync(mode, 'old')
+    const b = start()
+    await b.shot() // screencapture may not be allowed here; what matters is that it fell back
+    assert.deepEqual(fs.readFileSync(calls, 'utf8').trim().split('\n').filter(l => l !== 'locked').slice(0, 3), ['shot 1440 0.7', 'wake', 'size'])
+    b.srv.kill()
+  })
+
   test('lists its tools and asks for a screenshot before a click', async () => {
     const dir = tmpDir()
     const ctl = path.join(dir, 'screenctl'), calls = path.join(dir, 'calls')
@@ -1448,7 +1565,7 @@ describe('screen-control extra (extras/screen)', () => {
     fs.mkdirSync(path.join(dir, 'notes'))
     const noteFor = (id, more) => fs.writeFileSync(path.join(dir, 'notes', `${id}.json`), JSON.stringify({ id, text: 'x', ...more }))
     noteFor('allowed', {}); noteFor('not-allowed', { screen: false }) // apps before 1.5 send no `screen`: allowed
-    const srv = spawn(process.execPath, [new URL('../extras/screen/server.mjs', import.meta.url).pathname], { env: { ...process.env, HANDOFF_SCREENCTL: ctl, CLAUDE_WATCH_NOTES_DIR: dir, HANDOFF_NOTE: 'allowed' } })
+    const srv = spawn(process.execPath, [fileURLToPath(new URL('../extras/screen/server.mjs', import.meta.url))], { env: { ...process.env, HANDOFF_SCREENCTL: ctl, CLAUDE_WATCH_NOTES_DIR: dir, HANDOFF_NOTE: 'allowed' } })
     spawned.add(srv)
     let buf = ''
     const waiting = new Map()
@@ -1475,7 +1592,7 @@ describe('screen-control extra (extras/screen)', () => {
     fs.rmSync(path.join(dir, 'locked'))
     srv.kill()
     // A note sent with Settings → Computer use off: every tool refuses.
-    const off = spawn(process.execPath, [new URL('../extras/screen/server.mjs', import.meta.url).pathname], { env: { ...process.env, HANDOFF_SCREENCTL: ctl, CLAUDE_WATCH_NOTES_DIR: dir, HANDOFF_NOTE: 'not-allowed' } })
+    const off = spawn(process.execPath, [fileURLToPath(new URL('../extras/screen/server.mjs', import.meta.url))], { env: { ...process.env, HANDOFF_SCREENCTL: ctl, CLAUDE_WATCH_NOTES_DIR: dir, HANDOFF_NOTE: 'not-allowed' } })
     spawned.add(off)
     const r = await new Promise(resolve => {
       off.stdout.on('data', d => resolve(JSON.parse(String(d).split('\n')[0])))
